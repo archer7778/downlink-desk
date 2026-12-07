@@ -91,7 +91,9 @@ def test_pipeline():
         assert st.get("heard") and st.get("scheduled") and st.get("nothing")
         # frames outside stale orbit data's range get positions once fresh orbit data arrives
         from downlink_desk import baseline
-        tle0 = dbm.smeta_get(conn, 60237, "tle")
+        # The mock TLE carries a fixed date, so treat it as fresh (as the other tests do); otherwise
+        # this check starts failing 45 days after that date, when every frame is "too far" from it.
+        tle0 = {**dbm.smeta_get(conn, 60237, "tle"), "epoch_ms": dbm.now_ms()}
         dbm.smeta_set(conn, 60237, "tle", {**tle0, "epoch_ms": tle0["epoch_ms"] - 100 * 86_400_000})
         conn.execute("UPDATE frames SET phase_min=NULL WHERE norad=60237"); conn.commit()
         baseline.fill_phases(conn, 60237)
