@@ -40,6 +40,14 @@ def _subsystem(name):
     return name
 
 
+def _deglitch(rows):
+    """Drop single readings that disagree with both neighbours while the neighbours agree with each
+    other: a corrupted frame (68, 19, 68), not a restart. A counter that really steps up stays up."""
+    keep = [r for i, r in enumerate(rows)
+            if not (0 < i < len(rows) - 1 and rows[i - 1][1] == rows[i + 1][1] != r[1])]
+    return keep
+
+
 def restarts(conn, spec, norad, days=30, now=None):
     now = now or dbm.now_ms()
     since = now - days * DAY
@@ -70,6 +78,7 @@ def restarts(conn, spec, norad, days=30, now=None):
     for c in _boot_channels(conn, spec, norad):
         rows = conn.execute("SELECT ts_ms, value FROM points WHERE norad=? AND channel=? AND ts_ms>? ORDER BY ts_ms",
                             (norad, c["id"], since - 7 * DAY)).fetchall()
+        rows = _deglitch(rows)
         boots.setdefault(_subsystem(c.get("name", c["id"])), []).append(rows)
 
     def denied(f):
@@ -83,6 +92,7 @@ def restarts(conn, spec, norad, days=30, now=None):
     for c in _boot_channels(conn, spec, norad):
         rows = conn.execute("SELECT ts_ms, value FROM points WHERE norad=? AND channel=? AND ts_ms>? ORDER BY ts_ms",
                             (norad, c["id"], since)).fetchall()
+        rows = _deglitch(rows)
         for (t0, v0), (t1, v1) in zip(rows, rows[1:]):
             if v1 > v0:
                 sub = _subsystem(c.get("name", c["id"]))
