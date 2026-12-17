@@ -15,8 +15,36 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-TLE = ("1 60237U 24128C   26283.93962216  .00003793  00000-0  26257-3 0  9991",
-       "2 60237  61.9894 169.9307 0023442 160.3425 199.8578 15.07305724123713")
+_TLE = ("1 60237U 24128C   26283.93962216  .00003793  00000-0  26257-3 0  9991",
+        "2 60237  61.9894 169.9307 0023442 160.3425 199.8578 15.07305724123713")
+
+
+def _dated(tle, when=None):
+    """The same orbit, re-dated to a day before `when` (default: now). Orbit data is only trusted
+    within 45 days of its date, so a fixed date made the tests start failing on their own.
+    The orbit plane is turned by Earth's J2 precession over the shift, so the satellite meets the
+    Sun the way the real one does on the new date (eclipses and all)."""
+    import datetime as _dt
+    import math as _m
+
+    def stamp(line, body):
+        return body + str(sum(int(c) if c.isdigit() else (1 if c == "-" else 0) for c in body) % 10)
+
+    yy, doy0 = int(tle[0][18:20]), float(tle[0][20:32])
+    t0 = _dt.datetime(2000 + yy, 1, 1, tzinfo=_dt.timezone.utc) + _dt.timedelta(days=doy0 - 1)
+    t = (when or _dt.datetime.now(_dt.timezone.utc)) - _dt.timedelta(days=1)
+    doy = 1 + (t - _dt.datetime(t.year, 1, 1, tzinfo=_dt.timezone.utc)).total_seconds() / 86400
+    inc, raan, ecc = float(tle[1][8:16]), float(tle[1][17:25]), float("0." + tle[1][26:33])
+    n = float(tle[1][52:63]) * 2 * _m.pi / 86400                       # rad/s
+    a = (398600.4418 / n ** 2) ** (1 / 3)
+    rate = -1.5 * n * 1.08263e-3 * (6378.137 / a) ** 2 * _m.cos(_m.radians(inc)) / (1 - ecc ** 2) ** 2
+    raan = (raan + _m.degrees(rate * (t - t0).total_seconds())) % 360
+    l1 = stamp(1, tle[0][:18] + f"{t.year % 100:02d}{doy:012.8f}" + tle[0][32:68])
+    l2 = stamp(2, tle[1][:17] + f"{raan:8.4f}" + tle[1][25:68])
+    return (l1, l2)
+
+
+TLE = _dated(_TLE)
 OBSERVERS = ["N0SSE-EM13ke", "KM7DOS-CN87xi", "IV3DXW-JN65qq", "Piszkesteto UHF-JN97ww", "KC1OCA-FN32uc"]
 
 

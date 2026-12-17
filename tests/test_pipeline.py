@@ -488,6 +488,16 @@ def test_forensics_and_silence():
         conn.execute("UPDATE points SET value=7 WHERE channel='uhf_boots'")   # the counter says: never restarted
         conn.commit()
         assert not forensics.restarts(conn, cfg.channels(), 60237, 30)["restarts"]
+        # one corrupted frame (seen on GRBBeta: boots 68, 19, 68) is not a restart, low or high
+        mid = [t for t, _ in rows][len(rows) // 3: len(rows) // 3 + 2 * len(rows) // 3: len(rows) // 3]
+        conn.execute("UPDATE points SET value=2 WHERE channel='uhf_boots' AND ts_ms=?", (mid[0],))
+        conn.execute("UPDATE points SET value=99 WHERE channel='uhf_boots' AND ts_ms=?", (mid[1],))
+        conn.commit()
+        assert not forensics.restarts(conn, cfg.channels(), 60237, 30)["restarts"]
+        # ...but a counter that steps up and stays up is
+        conn.execute("UPDATE points SET value=8 WHERE channel='uhf_boots' AND ts_ms>?", (mid[1],))
+        conn.commit()
+        assert any(f["subsystem"] == "UHF" for f in forensics.restarts(conn, cfg.channels(), 60237, 30)["restarts"])
         conn.execute("DELETE FROM points WHERE channel='uhf_boots'")
         conn.commit()
         # frames only count for the station that was scheduled; others' frames still prove it's alive
