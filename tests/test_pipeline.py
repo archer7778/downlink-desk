@@ -628,7 +628,25 @@ def test_battery_health():
         assert abs(r["capacity_measured_mah"] - cap) / cap < 0.2   # the pack really holds 2703 mAh
         assert r["cycles"] > 10_000 and 0.8 < r["life"]["capacity_now"] < 1.0
         assert r["grade"] in ("good", "watch")
+        assert r["balance_status"] == "ok" and r["balance_range_mah"][0] < expect_bal < r["balance_range_mah"][1]
         print(" ", battery.summary_line(r))
+
+        # The demo's false alarm: the charge-current sensor reads half the real charge, so the currents
+        # add up to a big deficit, while the voltage shows the pack back to full every orbit. Not a concern.
+        conn.execute("UPDATE points SET value=value*0.5 WHERE channel='bat_chg'")
+        conn.commit()
+        r = battery.analyse(conn, spec, 60237, "2024-07-09")
+        bal = next(c for c in r["checks"] if c["id"] == "balance")
+        print("half charge sensor:", r["balance_mah"], bal["status"], "|", battery.summary_line(r))
+        assert r["balance_mah"] < -0.02 * cap and bal["status"] == "unclear" and r["grade"] != "concern"
+        assert "unclear" in battery.summary_line(r) and not battery.summary_line(r).startswith("Battery concern")
+        # ...but if the pack were really failing to reach full, the same deficit is a concern.
+        real = {**spec, "battery": {**spec["battery"], "v_full": 9.0}}
+        r = battery.analyse(conn, real, 60237, "2024-07-09")
+        assert r["balance_status"] == "crit" and r["grade"] == "concern", r["balance_status"]
+        conn.execute("UPDATE points SET value=value*2 WHERE channel='bat_chg'")
+
+        saved = [(ph, sh_, i) for i, ph, sh_ in conn.execute("SELECT id, phase_min, shadow_min FROM frames")]
         # A full-sunlight season: no sunrise to measure from. It must still be judged, not "learning" forever.
         conn.execute("UPDATE frames SET phase_min=-1, shadow_min=0")
         conn.commit()
@@ -637,6 +655,18 @@ def test_battery_health():
         assert r["grade"] != "learning" and r["shadow_min"] == 0 and r.get("balance_mah") is not None
         assert any(c["id"] == "dod" and c["value"] == "0%" for c in r["checks"])
         assert battery.summary_line(r)
+
+        # Frames almost all from eclipse, as volunteer coverage sometimes is: too thin to judge.
+        conn.executemany("UPDATE frames SET phase_min=?, shadow_min=? WHERE id=?", saved)
+        sunlit = [row[0] for row in conn.execute("SELECT id FROM frames WHERE phase_min<? ORDER BY ts_ms", (sunset,))]
+        gone = sunlit[24:]
+        conn.executemany("DELETE FROM points WHERE frame_id=?", [(i,) for i in gone])
+        conn.executemany("DELETE FROM frames WHERE id=?", [(i,) for i in gone])
+        conn.commit()
+        r = battery.analyse(conn, spec, 60237, "2024-07-09")
+        print("thin sunlight:", r.get("balance_sides"), r.get("balance_status"))
+        assert r["balance_sides"]["sunlit"]["frames"] < battery.SIDE_MIN_FRAMES
+        assert r["balance_status"] == "unclear" and "thinly sampled" in next(c for c in r["checks"] if c["id"] == "balance")["detail"]
     finally:
         shutil.rmtree(tmp)
 

@@ -239,6 +239,78 @@ def _check(cid, title, status, value, detail):
     return {"id": cid, "title": title, "status": status, "value": value, "detail": detail}
 
 
+SIDE_MIN_FRAMES = 30   # frames needed in each of sunlight and eclipse before the balance is judged
+SIDE_MIN_PASSES = 8    # ...from at least this many separate passes (frames in one pass aren't independent)
+
+
+def _orbit_net(rows, period):
+    """Average net current at each point in the orbit, and its integral (mAh per orbit) if the
+    frames cover at least half the orbit. Returns (bins, raw bins, filled bins, coverage, balance)."""
+    nb = max(1, int(math.ceil(period / BIN)))
+    net_b, net_raw = _bins(rows, "net", period, _clipped_mean)
+    cover = sum(1 for x in net_raw if x) / nb
+    netf = _fill(net_b)
+    balance = None
+    if netf and cover >= 0.5:
+        widths = [min(BIN, period - i * BIN) for i in range(nb)]   # the last bin is only part-full
+        balance = sum(x * w for x, w in zip(netf, widths)) / 60
+    return net_b, net_raw, netf, cover, balance
+
+
+def _judge_balance(res, phased, sunset, cap_mah, v_full):
+    """Turn the integrated balance into a verdict, without crying wolf.
+
+    Volunteer stations don't hear the satellite evenly around the orbit, so one side (often the
+    sunlit part) can rest on a handful of frames, and a current sensor can miss part of the charge.
+    Either makes the sum of currents look like a deficit that isn't there. So the verdict needs:
+      - enough frames from enough passes on both sides of the orbit;
+      - a 90% range (resampling whole passes) that is entirely in deficit before it says "concern";
+      - agreement with the voltage: a battery that is back to full by the end of every sunlit
+        stretch, with an end-of-eclipse voltage that isn't falling, is not running down, whatever
+        the currents add up to."""
+    bal, rng = res["balance_mah"], res.get("balance_range_mah")
+    rng_txt = f" (90% range {rng[0]:+} to {rng[1]:+} mAh)" if rng else ""
+    with_net = [r for r in phased if r["net"] is not None]
+    sides = {}
+    if sunset is not None:
+        for name, part in (("sunlit", [r for r in with_net if r["phase"] < sunset]),
+                           ("eclipse", [r for r in with_net if r["phase"] >= sunset])):
+            sides[name] = (len(part), len(_passes([(r["t"],) for r in part])))
+        res["balance_sides"] = {k: {"frames": n, "passes": p} for k, (n, p) in sides.items()}
+    side_txt = ", ".join(f"{n} frames from {p} passes in {k}" for k, (n, p) in sides.items())
+    thin = [k for k, (n, p) in sides.items() if n < SIDE_MIN_FRAMES or p < SIDE_MIN_PASSES]
+
+    def out(status, detail):
+        res["balance_status"] = status
+        return _check("balance", "Energy balance per orbit", status,
+                      f"{bal:+.0f} mAh" + ("?" if status == "unclear" else ""), detail)
+
+    if thin:
+        return out("unclear", f"The currents add up to {bal:+.0f} mAh per orbit{rng_txt}, but the {' and '.join(thin)} "
+                              f"part of the orbit is too thinly sampled to trust that ({side_txt}; it needs "
+                              f"{SIDE_MIN_FRAMES} frames from {SIDE_MIN_PASSES} passes on each side). "
+                              "The voltage checks below are the better guide for now.")
+    v_top, trend = res.get("v_top"), res.get("eoe_trend_v_per_month")
+    tops_up = v_top is not None and v_top >= v_full - 0.15 and (trend is None or trend > -0.01)
+    if bal < 0 and tops_up:
+        return out("unclear", f"The currents add up to {bal:+.0f} mAh per orbit{rng_txt}, yet the battery is back to "
+                              f"{v_top:.2f} V by the end of every sunlit stretch"
+                              + (f" and its end-of-eclipse voltage is {'steady' if abs(trend) < 0.003 else 'rising'}"
+                                 if trend is not None else "")
+                              + ", so it isn't really running down. More likely the current sensors miss part of the "
+                              f"charge, or the frames favour one part of the orbit ({side_txt}). Trust the voltage over this sum.")
+    cat = lambda x: "ok" if x > 0.01 * cap_mah else "warn" if x > -0.02 * cap_mah else "crit"
+    st = cat(bal)
+    if st == "crit" and rng and cat(rng[1]) != "crit":
+        st = "warn"   # the point estimate is bad, but the data can't rule out a milder deficit
+    return out(st, ("Takes in more charge in sunlight than it uses over the whole orbit, so the battery is kept topped up."
+                    if st == "ok" else "Roughly break-even over an orbit, or a deficit the data can't pin down yet; "
+                    "little margin if loads go up or panels degrade." if st == "warn"
+                    else "Uses more than it takes in, and the voltage agrees: the battery is running down orbit by orbit.")
+               + (f" 90% range {rng[0]:+} to {rng[1]:+} mAh." if rng else "") + f" Based on {side_txt or f'{len(phased)} frames'}, "
+               f"covering {res['coverage']:.0%} of the orbit.")
+
+
 def analyse(conn, spec, norad, launched=None, now=None):
     b = spec.get("battery")
     if not b:
@@ -271,26 +343,22 @@ def analyse(conn, spec, norad, launched=None, now=None):
         return res
 
     # ---- energy balance over one orbit ----
+    # The verdict is settled further down, once the voltage checks are in: see _judge_balance.
     nb = max(1, int(math.ceil(period / BIN)))
-    net_b, net_raw = _bins(phased, "net", period, _clipped_mean)
+    net_b, net_raw, netf, cover, balance = _orbit_net(phased, period)
     v_b, _ = _bins(phased, "v", period)
-    cover = sum(1 for x in net_raw if x) / nb
-    netf = _fill(net_b)
     vf = _fill(v_b)
     sunset = (period - shadow) if shadow else None
     res["profile"] = [[(i + .5) * BIN, net_b[i], v_b[i], len(net_raw[i])] for i in range(nb)]
     res["coverage"] = round(cover, 2)
-    balance = None
-    if netf and cover >= 0.5:
-        widths = [min(BIN, period - i * BIN) for i in range(nb)]   # the last bin is only part-full
-        balance = sum(x * w for x, w in zip(netf, widths)) / 60   # mAh per orbit
+    bal_at = len(C)
+    if balance is not None:
         res["balance_mah"] = round(balance, 1)
-        st = "ok" if balance > 0.01 * cap_mah else "warn" if balance > -0.02 * cap_mah else "crit"
-        C.append(_check("balance", "Energy balance per orbit", st, f"{balance:+.0f} mAh",
-                        ("Takes in more charge in sunlight than it uses over the whole orbit, so the battery is kept topped up."
-                         if st == "ok" else "Roughly break-even over an orbit; little margin if loads go up or panels degrade."
-                         if st == "warn" else "Uses more than it takes in: the battery is running down orbit by orbit.")
-                        + f" Based on {len(phased)} frames covering {cover:.0%} of the orbit."))
+        rng = _boot(_passes([(r["t"], r) for r in phased if r["net"] is not None]),
+                    lambda ps: _orbit_net([g[1] for p in ps for g in p], period)[4], 200)
+        if rng:
+            res["balance_range_mah"] = [round(rng[0]), round(rng[1])]
+        C.append(None)   # placeholder
     else:
         C.append(_check("balance", "Energy balance per orbit", "unknown", "—",
                         f"Frames so far cover only {cover:.0%} of the orbit; need about half to integrate it."))
@@ -345,6 +413,9 @@ def analyse(conn, spec, norad, launched=None, now=None):
     else:
         C.append(_check("full", "Voltage checks", "unknown", "—",
                         "Couldn't work out the voltage scale; set battery.voltage.scale in the channels file."))
+
+    if balance is not None:
+        C[bal_at] = _judge_balance(res, phased, sunset, cap_mah, b["v_full"])
 
     # ---- temperature windows ----
     temps = [r for r in recent if r["temp"] is not None]
@@ -533,7 +604,9 @@ def summary_line(r):
     if r.get("grade") == "learning":
         return f"Battery: still gathering data ({r.get('need', 0)} more frames with an orbit position needed)"
     bits = []
-    if "balance_mah" in r:
+    if r.get("balance_status") == "unclear":
+        bits.append("energy balance unclear")
+    elif "balance_mah" in r:
         bits.append(f"{r['balance_mah']:+.0f} mAh per orbit")
     if "dod" in r:
         bits.append(f"{r['dod']:.0%} used per eclipse")
