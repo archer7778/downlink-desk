@@ -36,6 +36,20 @@ _LAST = {}                  # host -> monotonic time of the last request
 _PACE_LOCK = threading.Lock()
 
 
+class _StayOnHost(urllib.request.HTTPRedirectHandler):
+    """urllib follows redirects by itself and copies every header, the API key included, to
+    wherever they point. Follow one only within the same host and scheme; refuse anything else."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urllib.parse.urlparse(req.full_url), urllib.parse.urlparse(newurl)
+        if (new.scheme, new.netloc) != (old.scheme, old.netloc):
+            raise Refused(code, "SatNOGS redirected off its own address; not following it")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_StayOnHost)
+
+
 def _first(data):
     """The first record of a list answer (bare or paged), or None."""
     items = data.get("results", [data]) if isinstance(data, dict) else data
@@ -48,6 +62,7 @@ class Client:
     def __init__(self, api, token=""):
         self.api = api.rstrip("/")
         self.host = urllib.parse.urlparse(self.api).netloc
+        self.scheme = urllib.parse.urlparse(self.api).scheme
         self.token = token
         # Tests can speed up pacing, but only against a local mock server.
         local = self.host.split(":")[0] in ("127.0.0.1", "localhost")
@@ -57,7 +72,8 @@ class Client:
     def _get(self, url, params=None, auth=False, timeout=30, with_link=False):
         if params:
             url = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
-        if urllib.parse.urlparse(url).netloc != self.host:
+        u = urllib.parse.urlparse(url)
+        if u.netloc != self.host or u.scheme != self.scheme:   # a paging link to http:// would send the key in clear
             raise Refused(None, "refusing to follow a link off the SatNOGS host")
         headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
         if auth and self.token:
@@ -71,7 +87,7 @@ class Client:
                     time.sleep(wait)
                 _LAST[self.host] = time.monotonic()
             try:
-                with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as r:
+                with _OPENER.open(urllib.request.Request(url, headers=headers), timeout=timeout) as r:
                     self.last_status = r.status
                     data = json.loads(r.read().decode("utf-8"))
                     return (data, _next_link(r.headers.get("Link"))) if with_link else data

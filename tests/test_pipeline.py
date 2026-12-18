@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import urllib.request
 from pathlib import Path
 
@@ -221,8 +222,6 @@ def test_model_spaceweather_summary_stream():
     and the live stream all work end to end."""
     import math
     import random
-    import time
-    import urllib.request
     from downlink_desk import baseline, spacewx, summary
     from downlink_desk.orbit import in_saa, sun_phases
     from downlink_desk.server import App, make_handler
@@ -375,6 +374,33 @@ def test_model_spaceweather_summary_stream():
         assert post({"Content-Type": "application/json", "Origin": "https://evil.example"}) == 403
         assert post({"Content-Type": "application/json", "Origin": "http://127.0.0.1:8771"}) == 201
         assert post({"Content-Type": "application/json"}, b"[1,2,3]") == 400                    # not an object
+        # DNS rebinding: another site's name pointed at this machine, with a matching Origin
+        assert post({"Content-Type": "application/json", "Host": "evil.example:8771",
+                     "Origin": "http://evil.example:8771"}) == 403
+        def get(path, host):
+            try:
+                return urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8771" + path,
+                                                                     headers={"Host": host}), timeout=15).status
+            except urllib.error.HTTPError as e:
+                return e.code
+        assert get("/api/config", "evil.example:8771") == 403                                 # no home location
+        assert get("/api/config", "groundpi.local:8771") == 200 and get("/", "groundpi:8771") == 200
+        from downlink_desk.server import host_allowed, passcode_ok
+        assert all(host_allowed(h) for h in ("192.168.1.20:8080", "[fe80::1]:8080", "localhost:8080", "groundpi",
+                                             "groundpi.lan:8080", "pi.tail1234.ts.net", "", "groundpi.local."))
+        assert not any(host_allowed(h) for h in ("evil.example", "192.168.1.20.nip.io", "localhost.evil.com:8080"))
+        assert host_allowed("desk.example.org", ["desk.example.org"]) and host_allowed("anything.com", ["*"])
+        assert not passcode_ok("h\xe9llo", "hunter2") and passcode_ok("hunter2", "hunter2")   # no crash on odd text
+        # the updater (no root) asks for a restart by leaving a file; the console exits for systemd to restart it
+        from downlink_desk.server import watch_for_restart
+        flag, codes = tmp / "restart-requested", []
+        flag.touch()                                                   # stale from before this start: ignored
+        th = watch_for_restart(flag, check_s=0.05, exit=codes.append)
+        time.sleep(0.2)
+        assert not codes and not flag.exists()
+        flag.touch()
+        th.join(2)
+        assert codes == [75] and not flag.exists()
         assert post({"Content-Type": "application/json", "Content-Length": "-1"}, b"") in (400, 411)
         # hostile or broken inputs
         from downlink_desk.server import _cell, _finite
@@ -727,7 +753,124 @@ def test_network_failures():
         shutil.rmtree(tmp)
 
 
+def test_key_stays_on_satnogs():
+    """The API key is only ever sent to SatNOGS itself: a redirect to another host is refused (urllib
+    would otherwise copy the key there), a redirect within the host still works, and a paging link
+    that drops to http:// is refused."""
+    import http.server
+    import threading
+    from downlink_desk import satnogs
+    seen = {}
+
+    class Other(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen["other"] = self.headers.get("Authorization")
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    other = http.server.HTTPServer(("127.0.0.2", 0), Other)
+
+    class Api(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/api/telemetry/"):
+                if "leave" in self.path:
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.2:{other.server_port}/steal")
+                    self.end_headers()
+                    return
+                if "moved" in self.path:
+                    self.send_response(301)
+                    self.send_header("Location", "/api/telemetry/?satellite=1&page=2")
+                    self.end_headers()
+                    return
+                seen.setdefault("api", []).append(self.headers.get("Authorization"))
+                nxt = f"http://127.0.0.1:{api.server_port}/api/telemetry/?page=3" if "page=2" in self.path else None
+                b = json.dumps({"results": [{"timestamp": "2026-12-17T10:00:00Z", "frame": "AA"}], "next": nxt}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+        def log_message(self, *a):
+            pass
+
+    api = http.server.HTTPServer(("127.0.0.1", 0), Api)
+    for s in (other, api):
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    try:
+        c = satnogs.Client(f"http://127.0.0.1:{api.server_port}/api", token="SECRET")
+        c.gap = 0
+        try:
+            c._get(f"{c.api}/telemetry/?leave=1", auth=True)
+            raise AssertionError("an off-host redirect was followed")
+        except satnogs.Refused:
+            pass
+        assert "other" not in seen, "the key reached another host"
+        assert c._get(f"{c.api}/telemetry/?moved=1", auth=True)["results"]       # same host: followed
+        assert seen["api"] == ["Token SECRET"]
+        c2 = satnogs.Client(f"https://127.0.0.1:{api.server_port}/api", token="SECRET")
+        try:
+            c2._get(f"http://127.0.0.1:{api.server_port}/api/telemetry/", auth=True)   # https -> http
+            raise AssertionError("a downgrade to http was allowed")
+        except satnogs.Refused:
+            pass
+    finally:
+        api.shutdown()
+        other.shutdown()
+
+
+def test_one_packet_many_stations():
+    """Several stations hear the same packet and upload it a second or two apart, some in lower case:
+    it's one transmission, stored once. A repeat of the same bytes 25 s later is a new transmission.
+    An older database full of copies is cleaned up once when it's opened."""
+    from downlink_desk import db as dbm, fetch
+    from downlink_desk.config import Config
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        (tmp / "config.toml").write_text(f'[storage]\ndb = "{tmp}/t.db"\n[satellite]\n'
+                                         f'channels = "{ROOT}/channels/grbbeta.json"\n')
+        cfg = Config(tmp / "config.toml")
+        conn = dbm.open_db(cfg)
+        sat = dbm.satellites(conn)[0]
+        spec = fetch.spec_for(cfg, sat)
+        hexf = "86A240404040609082648EA4846103F0552C31"
+        frames = [{"timestamp": t, "frame": h, "observer": o} for t, h, o in (
+            ("2026-12-17T10:00:00Z", hexf, "st1"), ("2026-12-17T10:00:01Z", hexf, "st2"),
+            ("2026-12-17T10:00:00Z", hexf.lower(), "st3"), ("2026-12-17T10:00:02Z", hexf, "st4"),
+            ("2026-12-17T10:00:27Z", hexf, "st1"))]
+        new, _ = fetch.store(conn, sat, spec, frames)
+        assert new == 2, new
+        assert fetch.store(conn, sat, spec, frames)[0] == 0          # a later fetch returning them again
+        assert {r[0] for r in conn.execute("SELECT frame_hex FROM frames")} == {hexf}
+        # a database from before: copies stored directly, with channel values
+        conn.execute("DELETE FROM meta WHERE key='deduped_v1'")
+        t0 = 1797000000000
+        for i, (dt, h) in enumerate(((0, hexf), (1500, hexf.lower()), (0, hexf.lower()), (60_000, hexf))):
+            cur = conn.execute("INSERT INTO frames(ts_ms,frame_hex,fetched_ms,norad) VALUES(?,?,?,?)",
+                               (t0 + dt, h, t0, sat["norad"]))
+            conn.execute("INSERT INTO points(ts_ms,channel,value,frame_id,norad) VALUES(?,?,?,?,?)",
+                         (t0 + dt, "bat_t", 10.0 + i, cur.lastrowid, sat["norad"]))
+        conn.commit()
+        conn.close()
+        conn = dbm.open_db(cfg)
+        assert dbm.meta_get(conn, "deduped_v1")["removed"] == 2
+        assert conn.execute("SELECT COUNT(*) FROM frames WHERE ts_ms BETWEEN ? AND ?", (t0, t0 + 120_000)).fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM points WHERE ts_ms BETWEEN ? AND ?", (t0, t0 + 120_000)).fetchone()[0] == 2
+        assert not conn.execute("SELECT 1 FROM frames WHERE frame_hex<>UPPER(frame_hex)").fetchone()
+        assert conn.execute("SELECT COUNT(*) FROM points p LEFT JOIN frames f ON f.id=p.frame_id "
+                            "WHERE f.id IS NULL").fetchone()[0] == 0
+        conn.close()
+    finally:
+        shutil.rmtree(tmp)
+
+
 if __name__ == "__main__":
+    test_key_stays_on_satnogs()
+    test_one_packet_many_stations()
     test_migrates_v01_database()
     test_pipeline()
     test_model_spaceweather_summary_stream()

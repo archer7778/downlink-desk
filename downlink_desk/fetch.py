@@ -115,6 +115,9 @@ def store(conn, sat_row, spec, frames):
             bytes.fromhex(hexf)
         except ValueError:
             continue
+        hexf = hexf.upper()   # some stations upload lowercase; the same bytes must look the same
+        if dbm.same_packet(conn, norad, hexf, ts):   # another station already gave us this packet
+            continue
         fields = decode.clean(decode.decode(decoder, hexf))
         ftype = decode.frame_type(spec, fields)   # None: the decoder didn't recognise it
         cur = conn.execute(

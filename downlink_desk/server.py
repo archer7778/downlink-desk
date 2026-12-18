@@ -10,9 +10,11 @@ import gzip
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import math
 import mimetypes
+import os
 import queue
 import re
 import threading
@@ -572,7 +574,15 @@ def make_handler(app):
 
         def _authorised(self):
             code = app.cfg["server"]["write_passcode"]
-            return not code or hmac.compare_digest(self.headers.get("X-Passcode", ""), str(code))
+            return not code or passcode_ok(self.headers.get("X-Passcode", ""), code)
+
+        def _host_refused(self):
+            if host_allowed(self.headers.get("Host"), allowed_hosts(app.cfg)):
+                return False
+            name = re.sub(r"[^A-Za-z0-9.:\[\]-]", "", self.headers.get("Host") or "")[:80]
+            self._json({"error": f"This console doesn't answer to the name {name!r}. If that's how you reach it, "
+                                 "add it to allowed_hosts under [server] in config.toml and restart the console."}, 403)
+            return True
 
         def _body(self):
             n = int(self.headers.get("Content-Length") or 0)
@@ -584,6 +594,8 @@ def make_handler(app):
             return body
 
         def do_GET(self):
+            if self._host_refused():
+                return
             u = urlparse(self.path)
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
             p = u.path
@@ -666,6 +678,8 @@ def make_handler(app):
                 return self._json({"error": "internal error (details in the server's log)"}, 500)
 
         def do_POST(self):
+            if self._host_refused():
+                return
             u = urlparse(self.path)
             p = u.path
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
@@ -778,6 +792,42 @@ def make_handler(app):
 
 I64 = 2**62
 
+# Names no public DNS can hand out, so a web page elsewhere can't point one at this machine
+# (DNS rebinding) and then use the console as if it were its own page.
+PRIVATE_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".localhost", ".ts.net")
+
+
+def host_allowed(host_header, extra=()):
+    """Whether a request's Host is a way people really reach this console: an IP address, a bare
+    machine name, localhost or a private-network name, or one listed in allowed_hosts."""
+    h = (host_header or "").strip().lower()
+    if not h:
+        return True                       # no Host header: not a browser
+    if h.startswith("["):                 # [IPv6]:port
+        name = h[1:h.find("]")] if "]" in h else h
+    else:
+        name = h.rsplit(":", 1)[0] if h.count(":") == 1 else h
+    name = name.rstrip(".")
+    allowed = {str(x).strip().lower().rstrip(".") for x in extra if str(x).strip()}
+    if "*" in allowed or name in allowed:
+        return True
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    return "." not in name or name == "localhost" or name.endswith(PRIVATE_SUFFIXES)
+
+
+def allowed_hosts(cfg):
+    v = cfg["server"].get("allowed_hosts") or ""
+    return [x for x in (v if isinstance(v, list) else str(v).split(",")) if str(x).strip()]
+
+
+def passcode_ok(given, code):
+    """Constant-time compare that can't crash on odd characters (compare_digest refuses non-ASCII str)."""
+    return hmac.compare_digest((given or "").encode("utf-8", "replace"), str(code).encode("utf-8", "replace"))
+
 
 def _num(src, name, default, lo, hi, integer=True):
     """A number from a request, clamped to [lo, hi]. Rejects NaN, infinity and absurd sizes
@@ -837,6 +887,26 @@ def export_csv_rows(app, sat):
     yield buf.getvalue()
 
 
+def watch_for_restart(flag, check_s=2.0, exit=os._exit):
+    """The updater runs without administrator rights, so it can't restart this service itself. It
+    leaves a file instead; on seeing it the console exits with a failure code and systemd
+    (Restart=on-failure) starts it again on the new code a few seconds later."""
+    with contextlib.suppress(OSError):
+        flag.unlink()                 # a leftover from before this start is already done
+    def loop():
+        while True:
+            time.sleep(check_s)
+            if flag.exists():
+                with contextlib.suppress(OSError):
+                    flag.unlink()
+                print("Restarting for an update.", flush=True)
+                exit(75)
+                return
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+    return t
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Downlink Desk console server")
     ap.add_argument("--config")
@@ -845,6 +915,7 @@ def main(argv=None):
     app = App(cfg)
     s = cfg["server"]
     httpd = ThreadingHTTPServer((s["host"], int(s["port"])), make_handler(app))
+    watch_for_restart(cfg.root / "data" / "restart-requested")
     print(f"Downlink Desk {__version__} serving on http://{s['host']}:{s['port']}  (Ctrl+C to stop)")
     try:
         httpd.serve_forever()

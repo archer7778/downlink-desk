@@ -5,6 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-# Runs as root so it can restart the console; git and pip run as @USER@.
+# Runs as the console's own user, never as root: it only needs git and pip, and it asks the
+# console to restart by leaving a file the console watches for. Changes to these service files
+# still need an administrator: the update then waits for you to run  sudo deploy/update.sh
+User=@USER@
 ExecStart=@ROOT@/deploy/update.sh
 Nice=10

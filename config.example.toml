@@ -31,6 +31,10 @@ min_elevation = 10
 host = "0.0.0.0"
 port = 8080
 write_passcode = ""                 # optional: require this passcode for acknowledgements, notes and changes
+# The console answers to IP addresses, the machine's bare name, localhost and private names
+# (.local, .lan, .home, .home.arpa, .internal, .ts.net). That stops other websites using it through
+# DNS rebinding. If you reach it by another name (your own domain behind a proxy, say), list it:
+allowed_hosts = []                  # e.g. ["desk.example.org"]
 
 [storage]
 db = "data/downlink-desk.db"
