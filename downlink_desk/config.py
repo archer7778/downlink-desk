@@ -3,8 +3,11 @@ import json
 import os
 import tomllib
 from pathlib import Path
+from typing import Any
 
-DEFAULTS = {
+from ._types import JSON
+
+DEFAULTS: dict[str, dict[str, Any]] = {
     "satellite": {"norad": 60237, "name": "GRBBeta", "decoder": "grbbeta",
                   "channels": "channels/grbbeta.json"},
     "satnogs": {"api": "https://db.satnogs.org/api", "network_api": "https://network.satnogs.org/api",
@@ -23,7 +26,7 @@ DEFAULTS = {
 }
 
 
-def _coerce(section, key, value, default):
+def _coerce(section: str, key: str, value: Any, default: Any) -> Any:
     if isinstance(default, bool):
         if isinstance(value, bool):
             return value
@@ -45,12 +48,12 @@ def _coerce(section, key, value, default):
 
 
 class Config:
-    def __init__(self, path):
+    def __init__(self, path: str | os.PathLike[str]) -> None:
         self.path = Path(path).resolve()
         self.root = self.path.parent
         with open(self.path, "rb") as f:
             raw = tomllib.load(f)
-        self.data = {}
+        self.data: dict[str, Any] = {}
         for k, v in DEFAULTS.items():
             got = raw.get(k, {})
             if not isinstance(got, dict):
@@ -62,19 +65,19 @@ class Config:
             if k not in self.data:
                 self.data[k] = v
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str) -> JSON:
         return self.data[key]
 
-    def resolve(self, rel):
+    def resolve(self, rel: str | os.PathLike[str]) -> Path:
         p = Path(rel)
         return p if p.is_absolute() else self.root / p
 
     @property
-    def db_path(self):
+    def db_path(self) -> Path:
         return self.resolve(self["storage"]["db"])
 
     @property
-    def token(self):
+    def token(self) -> str:
         env = os.environ.get("SATNOGS_TOKEN", "").strip()
         if env:
             return env
@@ -83,12 +86,12 @@ class Config:
         except OSError:
             return ""
 
-    def channels(self):
+    def channels(self) -> JSON:
         with open(self.resolve(self["satellite"]["channels"]), encoding="utf-8") as f:
             return json.load(f)
 
 
-def find_config(arg=None):
+def find_config(arg: str | None=None) -> Config:
     for cand in [arg, os.environ.get("DOWNLINK_DESK_CONFIG"), "config.toml",
                  Path(__file__).resolve().parent.parent / "config.toml"]:
         if cand and Path(cand).is_file():

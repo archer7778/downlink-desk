@@ -1,0 +1,86 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "downlink-desk"
+dynamic = ["version"]
+description = "A ground-segment operations console for real satellites, built on SatNOGS telemetry."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Archie Maclean" }]
+requires-python = ">=3.11"
+dependencies = [
+    "satnogs-decoders>=1.129",
+    "sgp4>=2.23",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Scientific/Engineering :: Astronomy",
+    "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+# The archive analysis in analysis/ (pandas and NumPy). The console itself doesn't need them.
+analysis = ["pandas>=2.2", "numpy>=1.26"]
+dev = [
+    "pytest>=8",
+    "mypy>=1.11",
+    "ruff>=0.6",
+    "pandas>=2.2",
+    "numpy>=1.26",
+    "pandas-stubs",
+]
+
+[project.scripts]
+downlink-desk-server = "downlink_desk.server:main"
+downlink-desk-fetch = "downlink_desk.fetch:main"
+downlink-desk-export = "downlink_desk.export_static:main"
+
+[project.urls]
+Homepage = "https://github.com/archer7778/downlink-desk"
+Demo = "https://archer7778.github.io/downlink-desk/"
+Manual = "https://archer7778.github.io/downlink-desk-manual/"
+
+[tool.setuptools]
+packages = ["downlink_desk", "analysis"]
+
+[tool.setuptools.dynamic]
+version = { attr = "downlink_desk.__version__" }
+
+[tool.setuptools.package-data]
+downlink_desk = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.mypy]
+python_version = "3.11"
+packages = ["downlink_desk", "analysis"]
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+strict_equality = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+# Third-party packages without type information.
+[[tool.mypy.overrides]]
+module = ["satnogsdecoders", "satnogsdecoders.*", "sgp4", "sgp4.*", "kaitaistruct"]
+ignore_missing_imports = true
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+extend-exclude = ["web", "docs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501", "E701", "E702", "E731", "E741"]
+
+[tool.ruff.lint.per-file-ignores]
+# The tests put the repository on sys.path before importing it.
+"tests/*" = ["E402", "I001"]

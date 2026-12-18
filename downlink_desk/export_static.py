@@ -10,25 +10,28 @@ import argparse
 import json
 import shutil
 import time
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from . import __version__, baseline, logchain
 from . import db as dbm
+from ._types import Log
 from .catalog import entries
-from .config import find_config
+from .config import Config, find_config
 from .orbit import now_state
 from .server import WEB, App
 
 DAY = 86_400_000
 
 
-def _w(path, obj):
+def _w(path: Path, obj: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     from .server import _finite
     path.write_text(json.dumps(_finite(obj), separators=(",", ":"), allow_nan=False), encoding="utf-8")
 
 
-def export(cfg, out, refresh_hours=6, log=print):
+def export(cfg: Config, out: Path, refresh_hours: int=6, log: Log=print) -> None:
     out = Path(out)
     api = out / "api"
     if api.exists():
@@ -99,7 +102,7 @@ def export(cfg, out, refresh_hours=6, log=print):
         f"Downlink Desk {__version__}.")
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None=None) -> None:
     ap = argparse.ArgumentParser(description="Export a read-only static demo of the console")
     ap.add_argument("--config")
     ap.add_argument("--out", default="site")

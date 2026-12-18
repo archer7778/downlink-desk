@@ -1,14 +1,17 @@
 """The morning summary: what happened in the last 24 hours, pushed to your phone once a day."""
 import datetime as _dt
+import sqlite3
 
 from . import baseline, notify, spacewx
 from . import db as dbm
+from ._types import JSON, Log
 from .analysis import observation_report, silence
+from .config import Config
 
 DAY = 86_400_000
 
 
-def _tz(cfg):
+def _tz(cfg: Config) -> _dt.tzinfo | None:
     name = str(cfg["notify"].get("timezone") or "").strip()
     if name:
         try:
@@ -28,21 +31,21 @@ def _tz(cfg):
     return _dt.datetime.now().astimezone().tzinfo
 
 
-def _local(cfg, t_ms, fmt="%H:%M"):
+def _local(cfg: Config, t_ms: float, fmt: str="%H:%M") -> str:
     return _dt.datetime.fromtimestamp(t_ms / 1000, _tz(cfg)).strftime(fmt)
 
 
-def _ago(ms):
+def _ago(ms: int) -> str:
     h = ms / 3600_000
     return f"{round(ms / 60_000)} min" if h < 1.5 else f"{h:.1f} h" if h < 48 else f"{h / 24:.0f} days"
 
 
-def _fmt(v, c):
+def _fmt(v: float, c: JSON) -> str:
     dp = int(c.get("dp", 2))
     return f"{v:+.{dp}f}{(' ' + c['unit']) if c.get('unit') else ''}"
 
 
-def satellite_section(conn, cfg, sat, now):
+def satellite_section(conn: sqlite3.Connection, cfg: Config, sat: JSON, now: int) -> tuple[list[str], list[str]]:
     from .fetch import spec_for
     n = sat["norad"]
     spec = spec_for(cfg, sat)
@@ -137,7 +140,7 @@ def satellite_section(conn, cfg, sat, now):
     return lines, flags
 
 
-def build(conn, cfg, now=None):
+def build(conn: sqlite3.Connection, cfg: Config, now: int | None=None) -> JSON:
     now = now or dbm.now_ms()
     sats = dbm.satellites(conn)
     out, flags = [], []
@@ -181,7 +184,7 @@ def build(conn, cfg, now=None):
             "next_ms": next_time(cfg, now), "hour": cfg["notify"].get("summary_hour", 7)}
 
 
-def next_time(cfg, now):
+def next_time(cfg: Config, now: int) -> int | None:
     h = int(cfg["notify"].get("summary_hour", 7))
     if h < 0:
         return None
@@ -193,7 +196,7 @@ def next_time(cfg, now):
     return int(t.timestamp() * 1000)
 
 
-def maybe_send(conn, cfg, log=print, force=False):
+def maybe_send(conn: sqlite3.Connection, cfg: Config, log: Log=print, force: bool=False) -> bool:
     """Called after every fetch: sends once a day, at the first fetch after summary_hour (local time)."""
     if not str(cfg["notify"].get("ntfy_topic") or "").strip():
         return False

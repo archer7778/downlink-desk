@@ -14,10 +14,14 @@ noticing. Real spacecraft health monitoring works the same way, with far bigger 
 import math
 import random
 import re
+import sqlite3
 import statistics
 import zlib
+from collections.abc import Sequence
+from typing import Any
 
 from . import db as dbm
+from ._types import JSON
 
 DAY = 86_400_000
 BASE_DAYS = 21        # learn from up to three weeks...
@@ -35,7 +39,7 @@ SKIP = re.compile(r"(cnt|count|boot|uptime|since|time|status|state|mode|flag|_id
 
 # ---------- orbit phase for stored frames ----------
 
-def fill_phases(conn, norad, limit=20_000):
+def fill_phases(conn: sqlite3.Connection, norad: int, limit: int=20_000) -> int:
     """Work out minutes-since-sunrise and shadow length for frames that don't have them yet.
     Uses the stored TLE, so only frames within 45 days of its epoch are done; older ones get
     -2 (unknown). Full-sunlight seasons get phase -1."""
@@ -69,6 +73,7 @@ def fill_phases(conn, norad, limit=20_000):
                         (norad, epoch - 45 * DAY, epoch + 45 * DAY, limit)).fetchall()
     if gaps:
         from sgp4.api import Satrec
+
         from .orbit import state
         sat = Satrec.twoline2rv(tle["tle1"], tle["tle2"])
         fix = []
@@ -83,7 +88,7 @@ def fill_phases(conn, norad, limit=20_000):
 
 # ---------- which channels get a model ----------
 
-def model_channels(conn, spec, norad):
+def model_channels(conn: sqlite3.Connection, spec: JSON, norad: int) -> list[JSON]:
     chans = spec.get("channels") or []
     if chans and not spec.get("auto"):
         return [c for c in chans if not c.get("counter") and c.get("model", True)]
@@ -95,7 +100,7 @@ def model_channels(conn, spec, norad):
 
 # ---------- statistics helpers ----------
 
-def _q(sorted_v, f):
+def _q(sorted_v: Sequence[float], f: float) -> float | None:
     if not sorted_v:
         return None
     i = f * (len(sorted_v) - 1)
@@ -104,14 +109,21 @@ def _q(sorted_v, f):
     return sorted_v[lo] + (sorted_v[hi] - sorted_v[lo]) * (i - lo)
 
 
-def _robust_sigma(v):
+def _qx(sorted_v: Sequence[float], f: float) -> float:
+    """_q for a list that can't be empty."""
+    v = _q(sorted_v, f)
+    assert v is not None
+    return v
+
+
+def _robust_sigma(v: Sequence[float]) -> float:
     if len(v) < 2:
         return 0.0
     m = statistics.median(v)
     return 1.4826 * statistics.median([abs(x - m) for x in v])
 
 
-def _solve(A, b):
+def _solve(A: list[list[float]], b: list[float]) -> list[float] | None:
     """Solve A x = b for a small dense system (Gaussian elimination with partial pivoting)."""
     n = len(b)
     M = [row[:] + [b[i]] for i, row in enumerate(A)]
@@ -143,19 +155,19 @@ class _Fit:
     the data are sparse or leave gaps around the orbit. Frames with no orbit position fall back to
     the sunlit/shadow median."""
 
-    def __init__(self, base, period):
+    def __init__(self, base: Sequence[tuple[Any, ...]], period: float) -> None:
         self.period = period
         ph = [r for r in base if r[2] is not None and r[2] >= 0]
         sh = sorted(r[4] for r in base if r[4] is not None)
-        self.sh0 = statistics.median(sh) if sh and (_q(sh, .9) - _q(sh, .1)) >= 3 else None
+        self.sh0 = statistics.median(sh) if sh and (_qx(sh, .9) - _qx(sh, .1)) >= 3 else None
         cover = len({int(r[2] // BIN_MIN) for r in ph}) / max(1, math.ceil(period / BIN_MIN))
         self.K = 0 if len(ph) < 8 else 1 if (len(ph) < 40 or cover < .5) else 2 if (len(ph) < 120 or cover < .7) else 3
-        self.coef = None
+        self.coef: list[float] | None = None
         if ph:
             # Fit to medians of small cells (1 minute of orbit × 1 minute of shadow length), weighted
             # by how many samples each holds: the same curve as fitting every sample, a robust start,
             # and a few hundred rows instead of thousands (this has to run on a Pi Zero).
-            cells = {}
+            cells: dict[tuple[int, int | None], list[float]] = {}
             for r in ph:
                 key = (int(r[2]), round(r[4]) if (r[4] is not None and self.sh0 is not None) else None)
                 cells.setdefault(key, []).append(r[1])
@@ -194,12 +206,12 @@ class _Fit:
         self.k = self.coef[-1] if (self.coef and self.sh0 is not None) else 0.0
         # The curve is smooth, so tabulate it every 15 s of orbit and look values up (linear
         # interpolation) instead of evaluating sines and cosines for every sample.
-        self.table = None
+        self.table: list[float] | None = None
         if self.coef:
             n = int(period * 4) + 2
             self.table = [self.curve(i / 4) for i in range(n)]
 
-    def _feats(self, r, phase=None, shadow=None):
+    def _feats(self, r: Sequence[Any], phase: float | None=None, shadow: float | None=None) -> list[float]:
         th = 2 * math.pi * ((r[2] if phase is None else phase) / self.period)
         f = [1.0]
         for k in range(1, self.K + 1):
@@ -209,13 +221,12 @@ class _Fit:
             f.append((s - self.sh0) if s is not None else 0.0)
         return f
 
-    def curve(self, phase):
+    def curve(self, phase: float) -> float:
         """The fitted value at a phase, for the typical shadow length (used for the chart)."""
-        if not self.coef:
-            return None
+        assert self.coef, "curve() needs a fitted model"
         return sum(c * f for c, f in zip(self.coef, self._feats((0, 0, phase, 0, self.sh0))))
 
-    def expect(self, r):
+    def expect(self, r: Sequence[Any]) -> float:
         if self.table and r[2] is not None and r[2] >= 0:
             x = (r[2] % self.period) * 4
             i = int(x)
@@ -229,7 +240,7 @@ class _Fit:
         return base
 
 
-def _passes(rows, gap_ms=15 * 60_000):
+def _passes(rows: Sequence[Sequence[Any]], gap_ms: int=15 * 60_000) -> list[list[Any]]:
     """Group time-sorted samples into passes.
     Frames heard within 15 minutes of each other share the satellite's state at that moment, so they aren't independent
     evidence; the statistics below count passes, not frames."""
@@ -245,7 +256,7 @@ def _passes(rows, gap_ms=15 * 60_000):
     return groups
 
 
-def _passes_pairs(pairs, gap_ms=15 * 60_000):
+def _passes_pairs(pairs: Sequence[tuple[Sequence[Any], float]], gap_ms: int=15 * 60_000) -> list[list[tuple[Sequence[Any], float]]]:
     """_passes for (row, residual) pairs."""
     groups, cur, last = [], [], None
     for p in pairs:
@@ -259,14 +270,14 @@ def _passes_pairs(pairs, gap_ms=15 * 60_000):
     return groups
 
 
-def _theil_sen(pts):
+def _theil_sen(pts: Sequence[tuple[int, float]]) -> float | None:
     """Median of pairwise slopes: a trend line that a few odd points can't drag."""
     sl = [(pts[j][1] - pts[i][1]) / (pts[j][0] - pts[i][0]) for i in range(len(pts)) for j in range(i + 1, len(pts))
           if pts[j][0] != pts[i][0]]
     return statistics.median(sl) if sl else None
 
 
-def _change_point(series):
+def _change_point(series: Sequence[tuple[int, float]]) -> JSON | None:
     """When did the level change? The single most likely change point in a series of (time, value):
     the split that makes the cumulative sum of deviations from the overall mean largest
     (the classic CUSUM change-point estimator). Returns when it began and the levels either side."""
@@ -286,9 +297,9 @@ def _change_point(series):
             "direction": "up" if after > before else "down"}
 
 
-def _load(conn, norad, ids, since, until):
+def _load(conn: sqlite3.Connection, norad: int, ids: list[str], since: int, until: int) -> dict[str, list[Any]]:
     q = ",".join("?" * len(ids))
-    data = {i: [] for i in ids}
+    data: dict[str, list[Any]] = {i: [] for i in ids}
     for r in conn.execute(f"SELECT p.channel, p.ts_ms, p.value, f.phase_min, f.sunlit, f.shadow_min FROM points p "
                           f"JOIN frames f ON f.id=p.frame_id WHERE p.norad=? AND p.ts_ms>? AND p.ts_ms<=? "
                           f"AND p.channel IN ({q}) ORDER BY p.ts_ms", (norad, since, until, *ids)):
@@ -296,11 +307,12 @@ def _load(conn, norad, ids, since, until):
     return data
 
 
-def _period(conn, norad):
+def _period(conn: sqlite3.Connection, norad: int) -> tuple[float, JSON | None]:
     tle = dbm.smeta_get(conn, norad, "tle")
     if tle:
         try:
             from sgp4.api import Satrec
+
             from .orbit import period_min
             return period_min(Satrec.twoline2rv(tle["tle1"], tle["tle2"])), tle
         except Exception:
@@ -308,13 +320,13 @@ def _period(conn, norad):
     return 95.0, tle
 
 
-def compute(conn, spec, norad, now=None):
+def compute(conn: sqlite3.Connection, spec: JSON, norad: int, now: int | None=None) -> JSON:
     """Judge every modelled channel. Returns {'channels': [...], 'period_min', 'shadow_min_now', ...}."""
     now = now or dbm.now_ms()
     split = now - RECENT_DAYS * DAY
     chans = model_channels(conn, spec, norad)
     period, tle = _period(conn, norad)
-    out = {"now": now, "period_min": round(period, 2), "recent_days": RECENT_DAYS, "baseline_days": BASE_DAYS,
+    out: JSON = {"now": now, "period_min": round(period, 2), "recent_days": RECENT_DAYS, "baseline_days": BASE_DAYS,
            "channels": []}
     if tle:
         try:
@@ -380,7 +392,7 @@ def compute(conn, spec, norad, now=None):
             res["change"] = cp
         # long-term trend of the residuals, per week (robust slope over passes)
         if allp and allp[-1][0] - allp[0][0] >= 7 * DAY and len(allp) >= 10:
-            days = {}
+            days: dict[int, list[float]] = {}
             for t, v in allp:   # trend over daily medians: as robust, and a few dozen points not hundreds
                 days.setdefault(t // DAY, []).append(v)
             slope = _theil_sen([(d * DAY + DAY // 2, statistics.median(v)) for d, v in sorted(days.items())])
@@ -393,7 +405,7 @@ def compute(conn, spec, norad, now=None):
         # the bar to just above the largest routine excursions seen while learning.
         mb = statistics.median(bres)
         dev = sorted(abs(x - mb) for x in bres)
-        bar = max(UNUSUAL_SIGMA * sigma, 1.2 * _q(dev, 0.995))
+        bar = max(UNUSUAL_SIGMA * sigma, 1.2 * _qx(dev, 0.995))
         res["unusual_bar"] = bar
         unusual = [{"t": r[0], "value": r[1], "expected": r[1] - x, "sigmas": x / sigma}
                    for r, x in rres if abs(x - lvl) >= bar]
@@ -403,7 +415,7 @@ def compute(conn, spec, norad, now=None):
     return out
 
 
-def profile(conn, spec, norad, ch, now=None):
+def profile(conn: sqlite3.Connection, spec: JSON, norad: int, ch: str, now: int | None=None) -> JSON:
     """Everything needed to draw one channel's orbit profile: the learned curve, the samples it
     learned from, and the recent samples being judged, against minutes since sunrise."""
     now = now or dbm.now_ms()

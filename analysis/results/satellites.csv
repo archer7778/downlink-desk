@@ -1,0 +1,12 @@
+norad,name,observations,vetted,heard,decoded,last_heard,stations_heard,heard_rate,days_since_heard,verdict,catalogue_status,disagrees
+40018,AprizeSat 9,288,133,1,1,2026-09-02 14:27:30+00:00,1,0.007518796992481203,106.76793981481481,silent lately,Operational,True
+43809,Centauri-1,186,78,6,0,2026-08-02 19:04:33+00:00,4,0.07692307692307693,137.57554398148147,silent lately,Operational,True
+45727,M2 PATHFINDER,257,74,3,1,2026-11-29 19:41:05+00:00,3,0.04054054054054054,18.550173611111113,silent lately,Operational,True
+48892,EG 3,280,134,13,4,2026-12-08 19:07:57+00:00,8,0.09701492537313433,9.57318287037037,heard rarely,Operational,True
+55041,Skykraft 1 Deployer,281,32,6,0,2026-11-18 21:24:48+00:00,5,0.1875,29.478148148148147,silent lately,Not looked up,False
+55054,SKYKRAFT-1A,0,0,0,0,,0,,,not enough evidence,Operational,False
+55061,SKYKRAFT-1C,0,0,0,0,,0,,,not enough evidence,Lookup failed,False
+60469,Waratah Seed-1,274,165,150,69,2026-12-17 11:09:22+00:00,17,0.9090909090909091,0.9055324074074074,heard regularly,Operational,False
+60527,CUAVA-2,280,173,160,94,2026-12-17 16:46:43+00:00,23,0.9248554913294798,0.671261574074074,heard regularly,Operational,False
+60556,Kanyini,220,107,6,1,2026-11-08 23:10:41+00:00,5,0.056074766355140186,39.40461805555555,silent lately,Operational,True
+63245,Buccaneer MM,226,107,4,0,2026-09-21 08:37:27+00:00,3,0.037383177570093455,88.01103009259259,silent lately,Operational,True

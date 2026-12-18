@@ -1,12 +1,17 @@
 """Shared reasoning about the data: scheduled observations versus frames received,
 the silent-satellite check, and the limits currently in force."""
 import json
+import sqlite3
+from typing import Any
+
+from ._types import JSON
+from .config import Config
 
 HOUR = 3600_000
 WINDOW_PAD = 120_000   # frames timestamped up to 2 min either side of an observation count towards it
 
 
-def observation_report(conn, cfg, since_ms, now_ms, norad):
+def observation_report(conn: sqlite3.Connection, cfg: Config, since_ms: float, now_ms: int, norad: int) -> list[JSON]:
     """Every observation of one satellite ending after since_ms, with what actually arrived during it."""
     grace = cfg["alerts"]["upload_grace_hours"] * HOUR
     out = []
@@ -35,12 +40,12 @@ def observation_report(conn, cfg, since_ms, now_ms, norad):
     return out
 
 
-def same_station(observer, station):
+def same_station(observer: str | None, station: str) -> bool:
     o, s = (observer or "").strip().lower(), (station or "").strip().lower()
     return bool(s) and (o == s or o.startswith(s + "-"))
 
 
-def silent_streak(report, cfg):
+def silent_streak(report: list[JSON], cfg: Config) -> list[JSON]:
     """Most recent run of finished, reasonably high observations that produced no frames at all.
     One empty observation is usually a station problem; several in a row across stations
     suggests the satellite itself went quiet."""
@@ -54,13 +59,13 @@ def silent_streak(report, cfg):
     return list(reversed(streak))
 
 
-def _good_limits(v):
+def _good_limits(v: Any) -> bool:
     import math
     return (isinstance(v, list) and len(v) == 4 and all(
         x is None or (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)) for x in v))
 
 
-def limits_in_force(conn, spec, norad, default_norad):
+def limits_in_force(conn: sqlite3.Connection, spec: JSON, norad: int, default_norad: int) -> dict[str, Any]:
     """Default limits from the channels file, overridden by signed limit changes in the log.
     Limit entries from before multi-satellite support carry no satellite and belong to the first one."""
     lim = {c["id"]: c.get("lim") for c in spec["channels"]}
@@ -83,7 +88,7 @@ def limits_in_force(conn, spec, norad, default_norad):
     return lim
 
 
-def silence_probability(report, cfg, prior=0.02, strength=4.0, alive_ms=0):
+def silence_probability(report: list[JSON], cfg: Config, prior: float=0.02, strength: float=4.0, alive_ms: int=0) -> JSON:
     """How likely is it that the satellite has really gone quiet, rather than the stations missing it?
 
     Each station has a track record in the last month: of its finished, reasonably high
@@ -102,7 +107,7 @@ def silence_probability(report, cfg, prior=0.02, strength=4.0, alive_ms=0):
         return {"probability": None, "misses": 0}
     hits = sum(1 for o in done if o["status"] == "heard")
     pg = (hits + 1) / (len(done) + 2)
-    st = {}
+    st: dict[str, tuple[int, int]] = {}
     for o in done:
         h, n = st.get(o["station"], (0, 0))
         st[o["station"]] = (h + (o["status"] == "heard"), n + 1)
@@ -124,7 +129,7 @@ def silence_probability(report, cfg, prior=0.02, strength=4.0, alive_ms=0):
             "last_heard": next((o["end"] for o in reversed(done) if o["status"] == "heard"), None)}
 
 
-def silence(conn, cfg, norad, now):
+def silence(conn: sqlite3.Connection, cfg: Config, norad: int, now: int) -> JSON:
     """Silent-satellite verdict: the Bayesian probability over the last month of observations, with
     the plain 'N misses in a row' rule as a fallback when there's no track record yet."""
     rep = observation_report(conn, cfg, now - 30 * 86_400_000, now, norad)

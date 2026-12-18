@@ -3,23 +3,27 @@ installed on this Pi, with hand-written bios for a featured few."""
 import importlib.util
 import json
 import re
+import sqlite3
 from pathlib import Path
+from typing import Any
 
 from . import db as dbm
 from . import satnogs
+from ._types import JSON, Log
+from .config import Config
 
 ROOT = Path(__file__).resolve().parent.parent
 DAY = 86_400_000
 
 
-def featured():
+def featured() -> list[JSON]:
     try:
         return json.loads((ROOT / "catalog" / "featured.json").read_text(encoding="utf-8"))["satellites"]
     except (OSError, ValueError, KeyError):
         return []
 
 
-def installed_decoders():
+def installed_decoders() -> set[str]:
     spec = importlib.util.find_spec("satnogsdecoders")
     if not spec or not spec.submodule_search_locations:
         return set()
@@ -27,27 +31,30 @@ def installed_decoders():
     return {p.stem for p in d.glob("*.py") if not p.stem.startswith("_")}
 
 
-def _path(cfg):
+def _path(cfg: Config) -> Path:
     return cfg.db_path.parent / "catalog.json"
 
 
-def refresh(conn, cfg, log=print, force=False):
+def refresh(conn: sqlite3.Connection, cfg: Config, log: Log=print, force: bool=False) -> None:
     """Once a day: the full SatNOGS satellite list, filtered to ones we can decode. Public, no key."""
     if not force and dbm.now_ms() - (dbm.meta_get(conn, "catalog_refreshed_ms", 0) or 0) < DAY:
         return
     dbm.meta_set(conn, "catalog_refreshed_ms", dbm.now_ms())
     decs = installed_decoders()
     c = satnogs.Client(cfg["satnogs"]["api"])
-    url, params, items = f"{c.api}/satellites/", {"format": "json"}, []
+    url = f"{c.api}/satellites/"
+    params: dict[str, Any] | None = {"format": "json"}
+    items: list[JSON] = []
     try:
         for _ in range(30):
             data = c._get(url, params, timeout=60)
             page = data.get("results", []) if isinstance(data, dict) else data
             items.extend(page if isinstance(page, list) else [])
-            url = data.get("next") if isinstance(data, dict) else None
+            nxt = data.get("next") if isinstance(data, dict) else None
             params = None
-            if not url:
+            if not nxt:
                 break
+            url = nxt
     except satnogs.Refused as e:
         log(f"Could not refresh the satellite catalog: {e}")
         return
@@ -70,7 +77,7 @@ def refresh(conn, cfg, log=print, force=False):
     log(f"Catalog: {len(out)} decodable satellites in orbit (from {len(items)} on SatNOGS).")
 
 
-def _row(s, decs):
+def _row(s: JSON, decs: set[str]) -> JSON | None:
     """One catalog record, or None if it's gone or we can't decode it."""
     if s.get("decayed") or str(s.get("status", "")).lower() in ("dead", "re-entered", "future"):
         return None
@@ -86,7 +93,7 @@ def _row(s, decs):
             "status": str(s.get("status") or "")}
 
 
-def entries(conn, cfg):
+def entries(conn: sqlite3.Connection, cfg: Config) -> list[JSON]:
     """Featured satellites first (with bios), then everything else we can decode."""
     try:
         rest = json.loads(_path(cfg).read_text(encoding="utf-8"))
@@ -112,10 +119,10 @@ def entries(conn, cfg):
     return out
 
 
-def find(conn, cfg, norad):
+def find(conn: sqlite3.Connection, cfg: Config, norad: int) -> JSON | None:
     return next((e for e in entries(conn, cfg) if e["norad"] == norad), None)
 
 
-def channels_for(entry):
+def channels_for(entry: JSON) -> str:
     ch = entry.get("channels") or ""
     return ch if ch and re.fullmatch(r"channels/[\w.-]+\.json", ch) and (ROOT / ch).is_file() else ""

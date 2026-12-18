@@ -1,17 +1,21 @@
 """Optional phone alerts through ntfy (https://ntfy.sh): install the ntfy app, subscribe to a
 topic name only you know, and put that name in config.toml under [notify]."""
+import sqlite3
 import urllib.request
+from collections.abc import Sequence
 
 from . import __version__
 from . import db as dbm
+from ._types import JSON, Log
 from .analysis import limits_in_force, silence
+from .config import Config
 
 
-def _ascii(s):
+def _ascii(s: str) -> str:
     return s.encode("latin-1", "replace").decode("latin-1")
 
 
-def send(cfg, title, message, priority="default", tags=""):
+def send(cfg: Config, title: str, message: str, priority: str="default", tags: str="") -> bool:
     n = cfg["notify"]
     topic = str(n.get("ntfy_topic") or "").strip()
     if not topic:
@@ -29,7 +33,7 @@ def send(cfg, title, message, priority="default", tags=""):
         return False
 
 
-def _once(conn, key):
+def _once(conn: sqlite3.Connection, key: str) -> bool:
     """True the first time a key is seen; remembers the last 500 keys."""
     seen = dbm.meta_get(conn, "notified", []) or []
     if key in seen:
@@ -38,7 +42,7 @@ def _once(conn, key):
     return True
 
 
-def after_fetch(conn, cfg, spec, new_ids, log=print, sat_row=None):
+def after_fetch(conn: sqlite3.Connection, cfg: Config, spec: JSON, new_ids: Sequence[int | None], log: Log=print, sat_row: JSON | None=None) -> None:
     """Look at what this fetch brought in and push anything an operator should hear about."""
     if not str(cfg["notify"].get("ntfy_topic") or "").strip():
         return
@@ -93,7 +97,7 @@ def after_fetch(conn, cfg, spec, new_ids, log=print, sat_row=None):
         log(f"Sent {sent} phone alert(s).")
 
 
-def model_changes(conn, cfg, sat_row, model, log=print):
+def model_changes(conn: sqlite3.Connection, cfg: Config, sat_row: JSON, model: JSON, log: Log=print) -> None:
     """Push when a channel starts drifting away from its learned normal. Remembers each
     channel's last status so it only fires on the change, at most once a day per channel."""
     norad, sat = sat_row["norad"], sat_row["name"]
@@ -113,7 +117,7 @@ def model_changes(conn, cfg, sat_row, model, log=print):
             log(f"Sent drift alert for {c['name']}.")
 
 
-def fetch_failed(conn, cfg):
+def fetch_failed(conn: sqlite3.Connection, cfg: Config) -> None:
     rows = conn.execute("SELECT ok, message FROM fetches ORDER BY id DESC LIMIT 3").fetchall()
     if len(rows) == 3 and not any(r["ok"] for r in rows) and not dbm.meta_get(conn, "fail_notified", False):
         if send(cfg, f"{cfg['satellite']['name']}: can't reach SatNOGS",
@@ -121,12 +125,12 @@ def fetch_failed(conn, cfg):
             dbm.meta_set(conn, "fail_notified", True)
 
 
-def fetch_ok(conn):
+def fetch_ok(conn: sqlite3.Connection) -> None:
     if dbm.meta_get(conn, "fail_notified", False):
         dbm.meta_set(conn, "fail_notified", False)
 
 
-def storage_check(conn, cfg, log=print):
+def storage_check(conn: sqlite3.Connection, cfg: Config, log: Log=print) -> JSON:
     """Warn once a day when the SD card is getting full."""
     st = dbm.storage(conn, cfg.db_path)
     if st.get("level") in ("warn", "crit") and _once(conn, f"disk:{dbm.now_ms() // 86_400_000}"):

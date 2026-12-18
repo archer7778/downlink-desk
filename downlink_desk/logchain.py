@@ -3,8 +3,12 @@ single chain: each one stores the SHA-256 of its own content plus the previous
 entry's hash. Editing or deleting an entry breaks the chain from that point."""
 import hashlib
 import json
+import sqlite3
 import threading
+from collections.abc import Mapping
+from typing import Any
 
+from ._types import JSON
 from .db import now_ms
 
 KINDS = {"ack", "shelve", "unshelve", "check", "note", "duty", "handover", "equip", "limits", "system", "satellite"}
@@ -12,15 +16,15 @@ GENESIS = "genesis"
 _lock = threading.Lock()
 
 
-def canon(seq, t_ms, kind, data_json, msg, cs, prev):
+def canon(seq: int, t_ms: int, kind: str, data_json: str, msg: str, cs: str, prev: str) -> str:
     return "␟".join([prev, str(seq), str(t_ms), kind, data_json, msg, cs])
 
 
-def digest(*parts):
+def digest(*parts: Any) -> str:
     return hashlib.sha256(canon(*parts).encode("utf-8")).hexdigest()
 
 
-def append(conn, kind, data, msg, cs):
+def append(conn: sqlite3.Connection, kind: str, data: JSON, msg: object, cs: object) -> JSON:
     if kind not in KINDS:
         raise ValueError("unknown entry kind")
     if not isinstance(data, dict):
@@ -45,17 +49,17 @@ def append(conn, kind, data, msg, cs):
                          "msg": msg, "cs": cs, "prev": prev, "hash": h})
 
 
-def row_to_entry(r):
+def row_to_entry(r: Mapping[str, Any]) -> JSON:
     return {"seq": r["seq"], "t": r["t_ms"], "kind": r["kind"], "data": json.loads(r["data_json"]),
             "msg": r["msg"], "cs": r["cs"], "prev": r["prev"], "hash": r["hash"]}
 
 
-def entries(conn, after=0, limit=5000):
+def entries(conn: sqlite3.Connection, after: int=0, limit: int=5000) -> list[JSON]:
     rows = conn.execute("SELECT * FROM log WHERE seq>? ORDER BY seq LIMIT ?", (after, limit)).fetchall()
     return [row_to_entry(r) for r in rows]
 
 
-def verify(conn):
+def verify(conn: sqlite3.Connection) -> JSON:
     prev, expected_seq, problems, n = GENESIS, 1, [], 0
     for r in conn.execute("SELECT * FROM log ORDER BY seq"):
         n += 1

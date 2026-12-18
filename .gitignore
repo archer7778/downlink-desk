@@ -10,3 +10,6 @@ data/
 *.log
 demo/
 site/
+.env
+analysis/cache/
+*.egg-info/

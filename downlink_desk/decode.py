@@ -1,11 +1,14 @@
 """Decode raw frames with the SatNOGS community decoders and map fields to channels."""
 import math
 import re
+from typing import Any
+
+from ._types import JSON
 
 _decoder_mod = None
 
 
-def _decoders():
+def _decoders() -> Any:
     global _decoder_mod
     if _decoder_mod is None:
         from satnogsdecoders import decoder  # imports every decoder; done once per run
@@ -13,7 +16,7 @@ def _decoders():
     return _decoder_mod
 
 
-def decode(decoder_name, frame_hex):
+def decode(decoder_name: str, frame_hex: str) -> JSON:
     """Return a flat {field: value} dict, or {} when the frame isn't one this decoder knows."""
     mod = _decoders()
     cls = getattr(mod, decoder_name.capitalize().replace("_", ""), None)
@@ -27,9 +30,9 @@ def decode(decoder_name, frame_hex):
         return {}
 
 
-def clean(fields):
+def clean(fields: JSON) -> JSON:
     """Keep JSON-friendly scalars; drop protocol noise. Capped, since frames come from anyone."""
-    out = {}
+    out: dict[str, int | float | str] = {}
     for k, v in list(fields.items())[:300]:
         k = str(k)[:80]
         if isinstance(v, bool):
@@ -47,7 +50,7 @@ JUNK = re.compile(r"(callsign|ssid|(^|_)ctl$|(^|_)pid$|crc|hbit|csp_hdr|_raw$|me
 AUTO_MAX = 80
 
 
-def auto_points(fields):
+def auto_points(fields: JSON) -> list[tuple[str, float]]:
     """Every numeric, non-protocol field becomes a channel, in raw units."""
     out = []
     for k, v in fields.items():
@@ -59,7 +62,7 @@ def auto_points(fields):
     return out
 
 
-def frame_type(spec, fields):
+def frame_type(spec: JSON, fields: JSON) -> str | None:
     if not spec.get("channels"):          # automatic mode: anything with health-like fields counts
         return "Decoded" if auto_points(fields) else None
     for ft in spec.get("frame_types", []):
@@ -68,7 +71,7 @@ def frame_type(spec, fields):
     return None
 
 
-def transform(name, x, ch):
+def transform(name: str | None, x: float, ch: JSON) -> float:
     if name in (None, "", "none"):
         return x
     if name == "scale":
@@ -84,7 +87,7 @@ def transform(name, x, ch):
     raise ValueError(f"unknown transform {name}")
 
 
-def channel_points(spec, fields):
+def channel_points(spec: JSON, fields: JSON) -> list[tuple[str, float]]:
     if not spec.get("channels"):
         return auto_points(fields)
     pts = []

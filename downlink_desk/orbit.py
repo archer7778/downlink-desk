@@ -1,5 +1,6 @@
 """Pass prediction over your station from the latest TLE, using SGP4."""
 import math
+from collections.abc import Iterable
 
 from sgp4.api import Satrec, jday
 
@@ -7,13 +8,13 @@ WGS84_A = 6378.137
 WGS84_F = 1 / 298.257223563
 
 
-def gmst(jd_ut1):
+def gmst(jd_ut1: float) -> float:
     t = (jd_ut1 - 2451545.0) / 36525.0
     g = 67310.54841 + (876600 * 3600 + 8640184.812866) * t + 0.093104 * t * t - 6.2e-6 * t ** 3
     return math.radians((g % 86400) / 240.0)
 
 
-def observer_ecef(lat, lon, alt_km):
+def observer_ecef(lat: float, lon: float, alt_km: float) -> tuple[float, float, float]:
     la, lo = math.radians(lat), math.radians(lon)
     e2 = WGS84_F * (2 - WGS84_F)
     n = WGS84_A / math.sqrt(1 - e2 * math.sin(la) ** 2)
@@ -22,7 +23,7 @@ def observer_ecef(lat, lon, alt_km):
             (n * (1 - e2) + alt_km) * math.sin(la))
 
 
-def look(sat, t_ms, lat, lon, alt_km):
+def look(sat: Satrec, t_ms: int, lat: float, lon: float, alt_km: float) -> tuple[float, float] | None:
     """Elevation and azimuth in degrees at a unix time in ms, or None on SGP4 error."""
     import datetime as _dt
     d = _dt.datetime.fromtimestamp(t_ms / 1000, _dt.timezone.utc)
@@ -46,14 +47,14 @@ def look(sat, t_ms, lat, lon, alt_km):
     return el, az
 
 
-def passes(tle1, tle2, start_ms, hours, lat, lon, alt_m=0.0, min_el=10.0, step_s=30):
+def passes(tle1: str, tle2: str, start_ms: int, hours: float, lat: float, lon: float, alt_m: float=0.0, min_el: float=10.0, step_s: int=30) -> list[dict[str, float]]:
     sat = Satrec.twoline2rv(tle1, tle2)
     alt_km = alt_m / 1000
     out, cur, prev_el = [], None, None
     end = start_ms + int(hours * 3600_000)
     t = start_ms
 
-    def refine(a, b):
+    def refine(a: int, b: int) -> int:
         for _ in range(12):
             m = (a + b) // 2
             lm = look(sat, m, lat, lon, alt_km)
@@ -70,11 +71,13 @@ def passes(tle1, tle2, start_ms, hours, lat, lon, alt_m=0.0, min_el=10.0, step_s
         el, az = lk
         if el > 0 and (prev_el is None or prev_el <= 0):
             aos = refine(t - step_s * 1000, t) if prev_el is not None else t
-            cur = {"aos": aos, "max_el": el, "max_t": t, "az_aos": round(look(sat, aos, lat, lon, alt_km)[1])}
+            at_aos = look(sat, aos, lat, lon, alt_km)
+            assert at_aos is not None   # the step after it was computed, so this one is too
+            cur = {"aos": aos, "max_el": el, "max_t": t, "az_aos": round(at_aos[1])}
         if cur and el > cur["max_el"]:
             cur["max_el"], cur["max_t"] = el, t
         if el <= 0 and cur:
-            def refine_los(a, b):
+            def refine_los(a: int, b: int) -> int:
                 for _ in range(12):
                     m = (a + b) // 2
                     lm = look(sat, m, lat, lon, alt_km)
@@ -85,7 +88,9 @@ def passes(tle1, tle2, start_ms, hours, lat, lon, alt_m=0.0, min_el=10.0, step_s
                 return a
             los = refine_los(t - step_s * 1000, t)
             cur["los"] = los
-            cur["az_los"] = round(look(sat, los, lat, lon, alt_km)[1])
+            at_los = look(sat, los, lat, lon, alt_km)
+            assert at_los is not None
+            cur["az_los"] = round(at_los[1])
             cur["max_el"] = round(cur["max_el"], 1)
             if cur["max_el"] >= min_el:
                 out.append(cur)
@@ -95,7 +100,7 @@ def passes(tle1, tle2, start_ms, hours, lat, lon, alt_m=0.0, min_el=10.0, step_s
     return out
 
 
-def valid_tle(tle1, tle2):
+def valid_tle(tle1: object, tle2: object) -> bool:
     """True if the two lines parse and propagate: a garbled TLE from upstream must never replace a
     good one, since every orbit calculation would then fail."""
     try:
@@ -108,7 +113,7 @@ def valid_tle(tle1, tle2):
         return False
 
 
-def tle_epoch_ms(tle1):
+def tle_epoch_ms(tle1: str) -> int:
     import datetime as _dt
     yy = int(tle1[18:20])
     doy = float(tle1[20:32])
@@ -119,13 +124,13 @@ def tle_epoch_ms(tle1):
 
 # ---------- sunlight, eclipse and ground track ----------
 
-def _jd(t_ms):
+def _jd(t_ms: int) -> tuple[float, float]:
     import datetime as _dt
     d = _dt.datetime.fromtimestamp(t_ms / 1000, _dt.timezone.utc)
     return jday(d.year, d.month, d.day, d.hour, d.minute, d.second + d.microsecond / 1e6)
 
 
-def sun_direction(jd):
+def sun_direction(jd: float) -> tuple[float, float, float]:
     """Unit vector to the Sun in an Earth-centred inertial frame (low-precision almanac formula,
     good to about 0.01°, far better than the shadow model needs)."""
     n = jd - 2451545.0
@@ -136,7 +141,7 @@ def sun_direction(jd):
     return (math.cos(lam), math.cos(eps) * math.sin(lam), math.sin(eps) * math.sin(lam))
 
 
-def state(sat, t_ms):
+def state(sat: Satrec, t_ms: int) -> dict[str, float] | None:
     """Where the satellite is and whether it's in sunlight. Cylindrical Earth-shadow model.
     None if it can't be worked out (a nonsense time, or the orbit model gives up)."""
     try:
@@ -159,17 +164,18 @@ def state(sat, t_ms):
     return {"sunlit": sunlit, "lat": round(lat, 2), "lon": round(lon, 2), "alt_km": round(alt, 1)}
 
 
-def eclipses(tle1, tle2, start_ms, end_ms, step_s=60):
+def eclipses(tle1: str, tle2: str, start_ms: int, end_ms: int, step_s: int=60) -> list[list[int]]:
     """Eclipse intervals [[start_ms, end_ms], ...] between two times."""
     sat = Satrec.twoline2rv(tle1, tle2)
-    out, cur = [], None
+    out: list[list[int]] = []
+    cur: list[int] | None = None
     t = start_ms
     while t <= end_ms:
         st = state(sat, t)
         if st is None:
             break
         if not st["sunlit"] and cur is None:
-            cur = [t, None]
+            cur = [t, t]   # the end is filled in when the satellite comes back into sunlight
         elif st["sunlit"] and cur is not None:
             cur[1] = t
             out.append(cur)
@@ -181,12 +187,12 @@ def eclipses(tle1, tle2, start_ms, end_ms, step_s=60):
     return out
 
 
-def period_min(sat):
+def period_min(sat: Satrec) -> float:
     """Orbital period in minutes (no_kozai is mean motion in radians per minute)."""
     return 2 * math.pi / sat.no_kozai
 
 
-def in_saa(lat, lon):
+def in_saa(lat: float | None, lon: float | None) -> bool:
     """Roughly inside the South Atlantic Anomaly at low-Earth-orbit heights, where the inner
     radiation belt dips closest to Earth and spacecraft see the most particle hits and upsets.
     An ellipse around the region (centre about 25°S 45°W); the real edge depends on altitude
@@ -196,7 +202,7 @@ def in_saa(lat, lon):
     return ((lat + 25) / 22) ** 2 + ((lon + 45) / 60) ** 2 <= 1
 
 
-def sun_phases(tle1, tle2, times):
+def sun_phases(tle1: str, tle2: str, times: Iterable[int]) -> dict[int, tuple[float | None, float | None]]:
     """For each time: (minutes since the satellite last came out of Earth's shadow,
     length of that orbit's shadow in minutes). Minutes since sunrise is a position in the
     day/night cycle of the orbit, which is what drives a small satellite's temperatures.
@@ -205,7 +211,7 @@ def sun_phases(tle1, tle2, times):
     sat = Satrec.twoline2rv(tle1, tle2)
     P = period_min(sat) * 60_000
     ts = sorted(set(times))
-    out = {}
+    out: dict[int, tuple[float | None, float | None]] = {}
     i = 0
     while i < len(ts):
         j = i
@@ -230,7 +236,7 @@ def sun_phases(tle1, tle2, times):
     return out
 
 
-def shadow_minutes(tle1, tle2, t_ms):
+def shadow_minutes(tle1: str, tle2: str, t_ms: int) -> float | None:
     """Length of the shadow in the orbit around t_ms (0 in a full-sunlight season)."""
     sat = Satrec.twoline2rv(tle1, tle2)
     P = period_min(sat) * 60_000
@@ -239,7 +245,7 @@ def shadow_minutes(tle1, tle2, t_ms):
     return round((full[0][1] - full[0][0]) / 60_000, 1) if full else 0.0
 
 
-def now_state(tle1, tle2, t_ms):
+def now_state(tle1: str, tle2: str, t_ms: int) -> dict[str, float] | None:
     """Current position, sunlight, and when sunlight next changes (searches 2 h ahead)."""
     sat = Satrec.twoline2rv(tle1, tle2)
     st = state(sat, t_ms)
