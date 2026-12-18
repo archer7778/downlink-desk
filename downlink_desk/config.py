@@ -12,7 +12,7 @@ DEFAULTS = {
                 "poll_minutes": 30, "max_pages": 4, "backfill_pages": 6, "upload_lookback_hours": 6,
                 "history_days": 21, "history_pages_per_fetch": 8},
     "station": {"name": "Home", "lat": 0.0, "lon": 0.0, "alt_m": 0.0, "min_elevation": 10.0},
-    "server": {"host": "0.0.0.0", "port": 8080, "write_passcode": ""},
+    "server": {"host": "0.0.0.0", "port": 8080, "write_passcode": "", "allowed_hosts": ""},
     "storage": {"db": "data/downlink-desk.db"},
     "alerts": {"stale_hours": 12, "upload_grace_hours": 3, "silent_after": 3, "min_obs_elevation": 15,
                "silent_probability": 0.8},

@@ -3,8 +3,13 @@
 # nightly), or by hand:   sudo ./deploy/update.sh
 #
 # Pulls new commits from GitHub only when that's a clean fast-forward, installs any new Python
-# packages, refreshes the systemd units if they changed, restarts the console, and checks it
-# answers. If anything fails it rolls back to the version that was running.
+# packages, restarts the console, and checks it answers. If anything fails it rolls back to the
+# version that was running.
+#
+# The timer runs it as the console's own user, not root: a script in a folder that user can edit
+# must never run with administrator rights. It restarts the console by leaving data/restart-requested,
+# which the console watches for (systemd then starts it again on the new code). An update that
+# changes the systemd units needs an administrator, so it waits until you run it with sudo.
 # It never touches config.toml, secrets/ or data/. Set auto_update = false under [updates] in
 # config.toml to stop it (checks still run with --check).
 set -uo pipefail
@@ -12,7 +17,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 USER_NAME="$(stat -c %U "$ROOT")"
 STATUS="$ROOT/data/update.json"
-cd "$ROOT"
+cd "$ROOT" || exit 1
 
 as_user() { if [ "$(id -u)" -eq 0 ]; then runuser -u "$USER_NAME" -- "$@"; else "$@"; fi; }
 cfgval() { awk -F= -v k="$1" '$1 ~ "^"k"[ ]*$" {sub(/#.*/,"",$2); gsub(/[ "]/,"",$2); print $2; exit}' config.toml 2>/dev/null; }
@@ -51,6 +56,10 @@ if [ "$AUTO" = "false" ] || [ "${1:-}" = "--check" ]; then
 fi
 
 CHANGED="$(as_user git diff --name-only HEAD "origin/$BRANCH")"
+if [ "$(id -u)" -ne 0 ] && grep -qE '^deploy/.*\.(service|timer)$' <<<"$CHANGED"; then
+  status held "This update changes the background services, which needs administrator rights. Run:  sudo $ROOT/deploy/update.sh" "$LOCAL" "$REMOTE"
+  exit 0
+fi
 
 # Don't swap the code under a fetch that's running: take the same lock the fetch job uses
 # (made by the app's user first, so the fetch can still open it afterwards).
@@ -73,6 +82,19 @@ install_units() {
   systemctl daemon-reload
 }
 
+health_started() {   # when the console now answering was started (ms), or nothing if it isn't answering
+  PORT="$(cfgval port)"; PORT="${PORT:-8080}"
+  as_user .venv/bin/python -c "import json,urllib.request; print(json.load(urllib.request.urlopen('http://127.0.0.1:${PORT}/api/health', timeout=5)).get('server_started_ms') or 0)" 2>/dev/null
+}
+
+restart_web() {   # as root: systemctl. Otherwise ask the console to restart itself.
+  if [ "$(id -u)" -eq 0 ]; then
+    systemctl restart downlink-desk-web 2>/dev/null
+  else
+    as_user touch "$ROOT/data/restart-requested"
+  fi
+}
+
 rollback() {
   as_user git reset -q --hard "$LOCAL"
   if grep -q '^requirements.txt$' <<<"$CHANGED"; then   # best effort: back to the old packages
@@ -80,8 +102,8 @@ rollback() {
   fi
   if [ "$(id -u)" -eq 0 ]; then
     grep -qE '^deploy/.*\.(service|timer)$' <<<"$CHANGED" && install_units
-    systemctl restart downlink-desk-web 2>/dev/null
   fi
+  restart_web
   status failed "Update to $REMOTE failed ($1); rolled back to $LOCAL." "$LOCAL" "$REMOTE"
   exit 1
 }
@@ -92,19 +114,20 @@ if grep -q '^requirements.txt$' <<<"$CHANGED"; then
 fi
 as_user .venv/bin/python -c "import downlink_desk.server, downlink_desk.fetch" || rollback "the new code doesn't load"
 
-if [ "$(id -u)" -eq 0 ]; then
-  if grep -qE '^deploy/.*\.(service|timer)$' <<<"$CHANGED"; then
-    install_units
-    systemctl enable downlink-desk-web.service >/dev/null 2>&1
-    # timers start now, not at the next reboot (a new nightly check would otherwise sit idle)
-    systemctl enable --now downlink-desk-fetch.timer downlink-desk-update.timer >/dev/null 2>&1
-  fi
-  systemctl restart downlink-desk-web
-  PORT="$(cfgval port)"; PORT="${PORT:-8080}"
+if [ "$(id -u)" -eq 0 ] && grep -qE '^deploy/.*\.(service|timer)$' <<<"$CHANGED"; then
+  install_units
+  systemctl enable downlink-desk-web.service >/dev/null 2>&1
+  # timers start now, not at the next reboot (a new nightly check would otherwise sit idle)
+  systemctl enable --now downlink-desk-fetch.timer downlink-desk-update.timer >/dev/null 2>&1
+fi
+if [ "$(id -u)" -eq 0 ] || [ -n "$(health_started)" ]; then   # only if a console is running to restart
+  ASKED_MS="$(date +%s%3N)"
+  restart_web
   ok=""
   for _ in $(seq 1 20); do
     sleep 3
-    if as_user .venv/bin/python -c "import urllib.request,sys; urllib.request.urlopen('http://127.0.0.1:${PORT}/api/health', timeout=5)" 2>/dev/null; then ok=1; break; fi
+    started="$(health_started)"
+    if [ -n "$started" ] && [ "$started" -ge "$ASKED_MS" ]; then ok=1; break; fi   # the new one, not the old
   done
   [ -n "$ok" ] || rollback "the console didn't come back after restarting"
 fi

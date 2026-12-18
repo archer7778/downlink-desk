@@ -75,7 +75,7 @@ NOAA space weather (every 3 h) ────────────────�
 - `downlink_desk/forensics.py` times restarts from uptime counters and tests for SAA clustering with a binomial tail probability; `analysis.silence_probability` is the Bayesian silent-satellite check (per-station hit rates with a Beta prior, odds updated by each miss).
 - `downlink_desk/battery.py` places every frame in the orbit's day/night cycle and integrates charge and discharge current around it; internal resistance comes from how voltage moves with current once the orbit pattern is removed.
 - `.github/workflows/demo.yml` builds the public demo: GitHub Actions fetches from SatNOGS every 6 hours, keeps the database in its cache between runs, and `downlink_desk/export_static.py` publishes a read-only snapshot of the console to GitHub Pages.
-- `deploy/update.sh` (run by a systemd timer after boot and nightly) fast-forwards from GitHub, installs new packages, restarts the console, checks it answers, and rolls back if not. It waits for a running fetch rather than swapping code under it.
+- `deploy/update.sh` (run by a systemd timer after boot and nightly, as the console's own user, never as root) fast-forwards from GitHub, installs new packages, has the console restart itself, checks the new one answers, and rolls back if not. It waits for a running fetch rather than swapping code under it. An update that changes the systemd units waits for you to run it with `sudo`.
 - Failure handling is tested, not assumed: the test suite breaks the SatNOGS connection 14 ways (dropped connections, truncated or non-JSON answers, server errors, junk records, a garbled orbit) and checks each one is recorded as a failed fetch and retried next cycle, with a good orbit never replaced by a bad one. One satellite failing doesn't stop the others; the fetch waits if the clock hasn't synced after boot (a Pi has no clock battery); the console and the fetch job write to the same database at once without locking each other out.
 - `downlink_desk/spacewx.py` reads NOAA SWPC's public JSON products; `downlink_desk/summary.py` builds the morning summary (`python -m downlink_desk.fetch --summary` prints it).
 
@@ -110,8 +110,8 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 - The South Atlantic Anomaly outline is an approximate ellipse; the real edge depends on altitude.
 - Limits and some unit conversions (millivolts, kelvin) are inferred from decoder field names. Check them against the mission's documentation.
 - The audit trail is tamper-evident, not tamper-proof: someone with access to the machine's files could rebuild the chain.
-- No user accounts. Run it on your home network or a private network such as Tailscale, and set `write_passcode` if others can reach it. Changes are only accepted from the console's own page, so another website can't make them through a visitor's browser.
-- The updater runs code from this repository with administrator rights on the machine, so anyone who can push to the repository can run code on it. Keep your GitHub account secure, or set `auto_update = false`.
+- No user accounts. Run it on your home network or a private network such as Tailscale, and set `write_passcode` if others can reach it. Changes are only accepted from the console's own page, and the console only answers to IP addresses and private names (`.local`, `.lan`, `.ts.net` and the like; add others under `allowed_hosts`), so another website can't use it through a visitor's browser, even with DNS rebinding.
+- The updater runs code from this repository on the machine (as the console's user, not as administrator), so anyone who can push to the repository can run code there. Keep your GitHub account secure, or set `auto_update = false`.
 
 ## Credits
 

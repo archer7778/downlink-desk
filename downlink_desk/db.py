@@ -104,6 +104,35 @@ def connect(path):
 PER_SAT_META = ("tle", "satellite", "last_attempt_ms", "last_ok_ms", "auth_error", "meta_refreshed_ms",
                 "obs_refreshed_ms")
 
+# Every station that hears a packet uploads it with its own reception time, a second or more
+# apart, so identical bytes within this window are one transmission, not several.
+SAME_PACKET_MS = 20_000
+
+
+def same_packet(conn, norad, frame_hex, ts):
+    """True if this exact packet is already stored, heard by another station (or the same one twice)."""
+    return conn.execute("SELECT 1 FROM frames WHERE norad=? AND ts_ms BETWEEN ? AND ? AND frame_hex=? LIMIT 1",
+                        (norad, ts - SAME_PACKET_MS, ts + SAME_PACKET_MS, frame_hex)).fetchone() is not None
+
+
+def dedupe_frames(conn):
+    """One-off clean-up for databases filled before packets were matched across stations: upper-case
+    the hex, then keep the first copy of each packet and drop the rest with their channel values.
+    Returns how many copies were removed."""
+    ids = [r[0] for r in conn.execute(
+        "SELECT b.id FROM frames a JOIN frames b ON b.ts_ms BETWEEN a.ts_ms - ? AND a.ts_ms + ? "
+        "AND UPPER(b.frame_hex)=UPPER(a.frame_hex) AND b.id>a.id AND b.norad IS a.norad",
+        (SAME_PACKET_MS, SAME_PACKET_MS))]
+    ids = sorted(set(ids))
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        q = ",".join("?" * len(chunk))
+        conn.execute(f"DELETE FROM points WHERE frame_id IN ({q})", chunk)
+        conn.execute(f"DELETE FROM frames WHERE id IN ({q})", chunk)
+    conn.execute("UPDATE frames SET frame_hex=UPPER(frame_hex) WHERE frame_hex<>UPPER(frame_hex)")
+    conn.commit()
+    return len(ids)
+
 
 def migrate(conn, cfg):
     """Bring a single-satellite (v0.1/v0.2) database up to multi-satellite form, once.
@@ -128,6 +157,9 @@ def migrate(conn, cfg):
             conn.execute("INSERT INTO meta(key,value) VALUES(?,?)", (f"{k}:{norad}", old["value"]))
             conn.execute("DELETE FROM meta WHERE key=?", (k,))
     conn.commit()
+    if not meta_get(conn, "deduped_v1"):
+        n = dedupe_frames(conn)
+        meta_set(conn, "deduped_v1", {"t": now_ms(), "removed": n})
 
 
 def satellites(conn, enabled_only=True):

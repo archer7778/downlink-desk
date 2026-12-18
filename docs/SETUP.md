@@ -86,7 +86,7 @@ Preview it any time with `.venv/bin/python -m downlink_desk.fetch --summary` (ad
 
 ## Starting at boot and updating itself
 
-Nothing to do: the installer sets the console and the fetch job to start whenever the Pi powers up. It also installs an updater that checks GitHub 5 minutes after boot and every night at about 03:30. When there's a new version it pulls it, installs any new Python packages, restarts the console and checks it answers; if anything goes wrong it rolls back to the version that was running. It won't update while files in the repository have been edited on the Pi (it says so in the console instead), and it never touches `config.toml`, `secrets/` or `data/`.
+Nothing to do: the installer sets the console and the fetch job to start whenever the Pi powers up. It also installs an updater that checks GitHub 5 minutes after boot and every night at about 03:30. When there's a new version it pulls it, installs any new Python packages, restarts the console and checks it answers; if anything goes wrong it rolls back to the version that was running. It runs as your normal user, not as root. It won't update while files in the repository have been edited on the Pi (it says so in the console instead), and it never touches `config.toml`, `secrets/` or `data/`. An update that changes the background services needs you to run `sudo ~/downlink-desk/deploy/update.sh` once; the console's About tab says when.
 
 - Update now: `sudo ~/downlink-desk/deploy/update.sh`
 - Just check: `sudo ~/downlink-desk/deploy/update.sh --check`
@@ -105,7 +105,7 @@ cd ~/downlink-desk && git pull && .venv/bin/python -m downlink_desk.fetch --rebu
 
 ## Reaching it from outside your home
 
-Don't open ports on your router. Install [Tailscale](https://tailscale.com) on the Pi and your phone/laptop instead (`curl -fsSL https://tailscale.com/install.sh | sh`, then `sudo tailscale up`), and use the Pi's Tailscale address. If teammates can reach it, set `write_passcode` in `config.toml`.
+Don't open ports on your router. Install [Tailscale](https://tailscale.com) on the Pi and your phone/laptop instead (`curl -fsSL https://tailscale.com/install.sh | sh`, then `sudo tailscale up`), and use the Pi's Tailscale address. If teammates can reach it, set `write_passcode` in `config.toml`. The console answers to IP addresses and private names (`groundpi.local`, Tailscale's `.ts.net` names and the like); if you reach it through a name of your own, add it to `allowed_hosts` under `[server]`.
 
 ## Tips for a Pi Zero 2 W
 
