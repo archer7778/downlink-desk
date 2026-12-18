@@ -1,0 +1,36 @@
+# Runs Downlink Desk with Docker instead of the systemd services in deploy/.
+#
+# 1. cp config.example.toml config.toml   and set your location (and anything else you like)
+# 2. echo "SATNOGS_TOKEN=your-satnogs-db-api-key" > .env
+# 3. docker compose up -d                 then open http://localhost:8080
+#
+# Two containers share one database: the console, and the fetch job that asks SatNOGS for
+# new frames every 30 minutes. The database lives in the downlink-data volume.
+services:
+  console:
+    build: .
+    image: downlink-desk
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./config.toml:/app/config.toml:ro
+      - downlink-data:/app/data
+    restart: unless-stopped
+
+  fetch:
+    image: downlink-desk
+    depends_on:
+      - console
+    environment:
+      SATNOGS_TOKEN: ${SATNOGS_TOKEN:?Put your SatNOGS DB API key in .env as SATNOGS_TOKEN=...}
+      FETCH_EVERY_MINUTES: ${FETCH_EVERY_MINUTES:-30}   # please keep this at 20 or more: SatNOGS is volunteer-run
+    volumes:
+      - ./config.toml:/app/config.toml:ro
+      - downlink-data:/app/data
+    # The fetch job itself skips a run that comes too soon after the last one, so a restart
+    # can't make it ask SatNOGS more often than the config allows.
+    command: ["sh", "-c", "while true; do python -m downlink_desk.fetch; sleep $$((FETCH_EVERY_MINUTES * 60)); done"]
+    restart: unless-stopped
+
+volumes:
+  downlink-data:
