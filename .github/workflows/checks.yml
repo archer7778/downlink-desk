@@ -1,0 +1,63 @@
+# Lint, type-check and test on every push and pull request, and check the Docker image builds
+# and answers. Third-party steps are pinned to exact commits (tags can be moved); the comment
+# shows the version.
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install
+        run: pip install -e ".[dev]"
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Type-check (mypy)
+        run: mypy
+
+      - name: Test (pytest)
+        run: pytest
+
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+
+      - name: Build the image
+        run: docker build -t downlink-desk .
+
+      - name: Start the console and check it answers
+        run: |
+          cp config.example.toml config.toml
+          docker run -d --name desk -p 8080:8080 \
+            -v "$PWD/config.toml:/app/config.toml:ro" downlink-desk
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/api/satellites >/dev/null; then
+              echo "Console is up."; curl -fsS -o /dev/null http://127.0.0.1:8080/; exit 0
+            fi
+            sleep 2
+          done
+          docker logs desk
+          exit 1

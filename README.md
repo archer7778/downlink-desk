@@ -94,13 +94,32 @@ cd downlink-desk
 
 The installer asks for your location and API key, sets up the console, the fetch job and the updater to start at every boot, and prints the console address (for example `http://groundpi.local:8080`). After that it keeps itself up to date. Optional extras in `config.toml`: phone alerts (`ntfy_topic`), your time zone for the morning summary, and `auto_update = false` if you'd rather update by hand.
 
+### Or with Docker
+
+```bash
+git clone https://github.com/archer7778/downlink-desk.git && cd downlink-desk
+cp config.example.toml config.toml                  # set your location under [station]
+echo "SATNOGS_TOKEN=your-satnogs-db-api-key" > .env
+docker compose up -d                                # then open http://localhost:8080
+```
+
+Two containers from one image: the console, and the fetch job every 30 minutes. The database lives in a Docker volume, so updating is `git pull && docker compose up -d --build`. The Docker setup doesn't use the self-updater in `deploy/`.
+
 ## Develop and test
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python tests/test_pipeline.py           # fetch → decode → store → verify, against a mock SatNOGS
+python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+.venv/bin/ruff check .        # lint
+.venv/bin/mypy                # type-check: every function is annotated
+.venv/bin/pytest              # the pipeline against a mock SatNOGS, plus the archive analysis
 .venv/bin/python tests/mock_satnogs.py --port 8765 # offline demo data source
 ```
+
+`pip install -e .` also adds the commands `downlink-desk-server`, `downlink-desk-fetch` and `downlink-desk-export`. GitHub Actions runs the lint, type-check and tests on Python 3.11 and 3.12 for every push, and checks the Docker image builds and answers.
+
+## Archive analysis
+
+[analysis/](analysis/) asks a wider question of the SatNOGS archive with pandas and NumPy: for a group of satellites, does what volunteer stations hear agree with the status the official catalogue gives them? On Australian satellites in December 2026, CelesTrak listed nine as operational; SatNOGS heard two of them regularly. See [analysis/README.md](analysis/README.md).
 
 ## Limitations
 
