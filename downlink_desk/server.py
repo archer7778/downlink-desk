@@ -6,6 +6,7 @@ Standard library only, so it runs comfortably on a Raspberry Pi Zero 2 W.
 import argparse
 import contextlib
 import csv
+import functools
 import gzip
 import hashlib
 import hmac
@@ -17,42 +18,47 @@ import mimetypes
 import os
 import queue
 import re
+import sqlite3
 import threading
 import time
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any, Literal, overload
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, baseline, battery, logchain, spacewx, summary
 from . import db as dbm
+from ._types import JSON
 from .analysis import _good_limits, observation_report, silence
 from .catalog import channels_for, entries, featured, find
-from .config import find_config
+from .config import Config, find_config
 from .fetch import spec_for
 from .orbit import in_saa
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 STARTED = dbm.now_ms()
-STATIC = {}
+STATIC: dict[str, tuple[tuple[str, int, int], bytes, bytes, str]] = {}
 
 
 class App:
-    def __init__(self, cfg):
+    def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self.conn = dbm.open_db(cfg)
         self.lock = threading.Lock()
-        self._pass_cache = {}
-        self._ecl_cache = {}
-        self._spec_cache = {}
-        self._model_cache = {}
-        self._cache = {}
-        self._pool = queue.LifoQueue()
+        self._pass_cache: dict[Any, Any] = {}
+        self._ecl_cache: dict[Any, JSON] = {}
+        self._spec_cache: dict[int, tuple[float, JSON]] = {}
+        self._model_cache: dict[Any, Any] = {}
+        self._cache: dict[Hashable, tuple[float, Any, Any]] = {}
+        self._pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue()
         self._fetching = False
         self._streams = 0
         self.max_streams = 12
         self._cond = threading.Condition()
-        self._events, self._ev_total = [], 0
-        self._watcher = None
+        self._events: list[tuple[str, JSON]] = []
+        self._ev_total = 0
+        self._watcher: threading.Thread | None = None
         if not self.conn.execute("SELECT 1 FROM log LIMIT 1").fetchone():
             s = cfg["satellite"]
             logchain.append(self.conn, "system", {"norad": s["norad"]},
@@ -60,7 +66,7 @@ class App:
 
     # ---------- plumbing ----------
     @contextlib.contextmanager
-    def ro(self):
+    def ro(self) -> Iterator[sqlite3.Connection]:
         """A read-only connection from a small pool. SQLite's WAL mode lets these read while the
         fetch job writes, so a slow read (the health model, the summary) never blocks the rest."""
         try:
@@ -75,7 +81,7 @@ class App:
             else:
                 c.close()
 
-    def cached(self, key, ttl, fn, sig=None):
+    def cached(self, key: Hashable, ttl: float, fn: Callable[[], Any], sig: Any=None) -> Any:
         """Small time-and-signature cache for results that are costly to rebuild."""
         hit = self._cache.get(key)
         now = time.time()
@@ -85,7 +91,7 @@ class App:
         self._cache[key] = (now, sig, val)
         return val
 
-    def data_sig(self, norad=None):
+    def data_sig(self, norad: int | None=None) -> tuple[Any, ...]:
         """Changes whenever a frame is stored (cheap: two index lookups)."""
         with self.ro() as c:
             if norad is None:
@@ -93,20 +99,20 @@ class App:
             return (c.execute("SELECT MAX(id) FROM frames").fetchone()[0],
                     c.execute("SELECT COUNT(*) FROM frames WHERE norad=? AND phase_min IS NULL", (norad,)).fetchone()[0])
 
-    def _storage(self):
+    def _storage(self) -> JSON:
         with self.ro() as c:
             return dbm.storage(c, self.cfg.db_path)
 
-    def _commissioned(self):
+    def _commissioned(self) -> int | None:
         with self.ro() as c:
             return c.execute("SELECT MIN(t_ms) m FROM log").fetchone()["m"]
 
     # ---------- satellites ----------
-    def sats(self, enabled_only=True):
+    def sats(self, enabled_only: bool=True) -> list[JSON]:
         with self.ro() as c:
             return dbm.satellites(c, enabled_only)
 
-    def sat(self, q):
+    def sat(self, q: Mapping[str, Any]) -> JSON:
         """The satellite a request is about: ?sat=NORAD, else the first one tracked."""
         rows = self.sats(False)
         want = q.get("sat")
@@ -118,7 +124,7 @@ class App:
             raise ValueError("no satellites tracked")
         return (enabled or rows)[0]
 
-    def spec(self, sat):
+    def spec(self, sat: JSON) -> JSON:
         """Curated channels file, or channels built from whatever fields have arrived."""
         key = sat["norad"]
         hit = self._spec_cache.get(key)
@@ -143,7 +149,7 @@ class App:
         self._spec_cache[key] = (time.time(), spec)
         return spec
 
-    def fleet(self):
+    def fleet(self) -> list[JSON]:
         """Each tracked satellite with a little status, for the picker."""
         now = dbm.now_ms()
         out = []
@@ -156,7 +162,7 @@ class App:
                 rep = observation_report(c, self.cfg, now - 3 * 86_400_000, now, n)
                 last_ok = dbm.smeta_get(c, n, "last_ok_ms")
                 obs_ref = dbm.smeta_get(c, n, "obs_refreshed_ms")
-            sil = self.cached(("silence", n), 300, lambda n=n: self._silence(n, now),
+            sil = self.cached(("silence", n), 300, functools.partial(self._silence, n, now),
                               self.data_sig(n) + (obs_ref, now // 600_000))
             nxt = next((o for o in sorted(rep, key=lambda o: o["start"]) if o["end"] > now), None)
             f = feat.get(n, {})
@@ -167,21 +173,21 @@ class App:
                         "country": f.get("country", ""), "launched": f.get("launched", ""), "website": f.get("website", "")})
         return out
 
-    def _silence(self, norad, now):
+    def _silence(self, norad: int, now: int) -> JSON:
         with self.ro() as c:
             return silence(c, self.cfg, norad, now)
 
-    def restarts(self, sat):
+    def restarts(self, sat: JSON) -> JSON:
         from . import forensics
         n = sat["norad"]
         spec = self.spec(sat)
 
-        def build():
+        def build() -> JSON:
             with self.ro() as c:
                 return forensics.restarts(c, spec, n, 30)
         return self.cached(("restarts", n), 600, build, self.data_sig(n))
 
-    def track(self, norad, cs):
+    def track(self, norad: int, cs: str) -> JSON:
         with self.lock:
             e = find(self.conn, self.cfg, norad)
         if not e:
@@ -199,7 +205,7 @@ class App:
         self._spec_cache.pop(norad, None)
         return entry
 
-    def untrack(self, norad, cs):
+    def untrack(self, norad: int, cs: str) -> JSON:
         with self.lock:
             row = self.conn.execute("SELECT * FROM satellites WHERE norad=?", (norad,)).fetchone()
             if not row:
@@ -212,7 +218,7 @@ class App:
                                    f"Stopped tracking {row['name']} (NORAD {norad}). Its stored data is kept.", cs or "system")
 
     # ---------- reads ----------
-    def config(self, sat):
+    def config(self, sat: JSON) -> JSON:
         c = self.cfg
         return {"version": __version__, "satellite": {"norad": sat["norad"], "name": sat["name"], "decoder": sat["decoder"]},
                 "station": c["station"], "poll_minutes": max(20, c["satnogs"]["poll_minutes"]), "stale_hours": c["alerts"]["stale_hours"],
@@ -221,7 +227,7 @@ class App:
                 "default_norad": int(c["satellite"]["norad"]),
                 "commissioned_ms": self._commissioned()}
 
-    def telemetry(self, sat, since=None, after_id=None):
+    def telemetry(self, sat: JSON, since: int | None=None, after_id: int | None=None) -> JSON:
         """Points grouped by channel, plus frame summaries.
         since: everything heard after a time (first load).
         after_id: only frames stored since the console last asked, whenever they were heard,
@@ -245,13 +251,13 @@ class App:
                                 (n, since)).fetchall()
                 frs = c.execute("SELECT id,ts_ms,observer,frame_type,decoded_ok,sunlit FROM frames WHERE norad=? AND ts_ms>? "
                                 "ORDER BY ts_ms", (n, since)).fetchall()
-        chans = {}
+        chans: dict[str, list[list[float]]] = {}
         for t, ch, v in pts:
             chans.setdefault(ch, []).append([t, round(v, 4)])
         return {"now": dbm.now_ms(), "max_id": max_id, "more": len(frs) == 5000, "channels": chans,
                 "frames": [list(r) for r in frs]}
 
-    def frames(self, sat, limit, before):
+    def frames(self, sat: JSON, limit: int, before: int | None) -> list[JSON]:
         with self.ro() as c:
             rows = c.execute(
                 "SELECT id,ts_ms,observer,station_id,app_source,frame_type,decoded_ok,fields_json,frame_hex,sunlit,sub_lat,sub_lon,phase_min,shadow_min FROM frames"
@@ -263,7 +269,7 @@ class App:
                  "phase": r["phase_min"] if (r["phase_min"] or 0) >= 0 else None, "shadow": r["shadow_min"],
                  "saa": in_saa(r["sub_lat"], r["sub_lon"])} for r in rows]
 
-    def observations(self, sat, days):
+    def observations(self, sat: JSON, days: float) -> JSON:
         now = dbm.now_ms()
         with self.ro() as c:
             rep = observation_report(c, self.cfg, now - days * 86_400_000, now, sat["norad"])
@@ -278,16 +284,16 @@ class App:
                 "silence": {k: v for k, v in sil.items() if k != "streak"},
                 "missed_run": [o["id"] for o in sil["streak"]]}
 
-    def _tle(self, sat):
+    def _tle(self, sat: JSON) -> JSON | None:
         with self.ro() as c:
             return dbm.smeta_get(c, sat["norad"], "tle")
 
-    def eclipses(self, sat, since, until):
+    def eclipses(self, sat: JSON, since: int, until: int) -> JSON:
         key = (sat["norad"], since // 1800_000, until // 1800_000)
         if key in self._ecl_cache:
             return self._ecl_cache[key]
         tle = self._tle(sat)
-        out = {"eclipses": []}
+        out: JSON = {"eclipses": []}
         if tle:
             from .orbit import eclipses
             out["eclipses"] = eclipses(tle["tle1"], tle["tle2"], since, until, 60)
@@ -295,7 +301,7 @@ class App:
         self._ecl_cache[key] = out
         return out
 
-    def now_state(self, sat):
+    def now_state(self, sat: JSON) -> JSON:
         tle = self._tle(sat)
         if not tle:
             return {}
@@ -303,15 +309,16 @@ class App:
         return self.cached(("now", sat["norad"]), 15, lambda: now_state(tle["tle1"], tle["tle2"], dbm.now_ms()) or {},
                            tle.get("tle1"))
 
-    def ground_track(self, sat, before_min=50, after_min=100, step_s=30):
+    def ground_track(self, sat: JSON, before_min: int=50, after_min: int=100, step_s: int=30) -> JSON:
         """Where the satellite was and will be: [t, lat, lon, alt_km, sunlit] every step_s seconds,
         for the globe's ground track and its moving dot (the browser interpolates between points)."""
         tle = self._tle(sat)
         if not tle:
             return {"points": []}
 
-        def build():
+        def build() -> JSON:
             from sgp4.api import Satrec
+
             from .orbit import period_min, state
             s = Satrec.twoline2rv(tle["tle1"], tle["tle2"])
             now = dbm.now_ms() // (step_s * 1000) * step_s * 1000
@@ -323,7 +330,7 @@ class App:
             return {"now": dbm.now_ms(), "period_min": round(period_min(s), 2), "step_s": step_s, "points": pts}
         return self.cached(("track", sat["norad"], before_min, after_min), 300, build, tle.get("tle1"))
 
-    def health(self, sat):
+    def health(self, sat: JSON) -> JSON:
         n = sat["norad"]
         with self.ro() as c:
             auth_error = bool(dbm.meta_get(c, "auth_error", False))
@@ -352,7 +359,7 @@ class App:
                 "fetching": self._fetching, "storage": store, "update": upd,
                 "auto_update": bool(self.cfg["updates"].get("auto_update", True)), "version": __version__}
 
-    def passes(self, sat, hours):
+    def passes(self, sat: JSON, hours: float) -> JSON:
         cached = self._pass_cache.get(sat["norad"])
         if cached and time.time() - cached[0] < 600 and cached[1]["hours"] >= hours:
             return cached[1]
@@ -372,36 +379,36 @@ class App:
         self._pass_cache[sat["norad"]] = (time.time(), out)
         return out
 
-    def model(self, sat):
+    def model(self, sat: JSON) -> JSON:
         n = sat["norad"]
         spec = self.spec(sat)
 
-        def build():
+        def build() -> JSON:
             with self.ro() as c:
                 return baseline.compute(c, spec, n)
         return self.cached(("model", n), 600, build, self.data_sig(n))
 
-    def battery(self, sat):
+    def battery(self, sat: JSON) -> JSON:
         n = sat["norad"]
         launched = next((f.get("launched") for f in featured() if f["norad"] == n), None)
         spec = self.spec(sat)
 
-        def build():
+        def build() -> JSON:
             with self.ro() as c:
                 return battery.analyse(c, spec, n, launched)
         return self.cached(("battery", n), 600, build, self.data_sig(n))
 
-    def profile(self, sat, ch):
+    def profile(self, sat: JSON, ch: str) -> JSON:
         with self.ro() as c:
             return baseline.profile(c, self.spec(sat), sat["norad"], ch)
 
-    def spaceweather(self, days):
+    def spaceweather(self, days: float) -> JSON:
         now = dbm.now_ms()
         with self.ro() as c:
             return spacewx.view(c, now - days * 86_400_000, now)
 
-    def summary(self):
-        def build():
+    def summary(self) -> JSON:
+        def build() -> JSON:
             with self.ro() as c:
                 out = summary.build(c, self.cfg)
                 out["sent_day"] = dbm.meta_get(c, "summary_sent")
@@ -412,7 +419,7 @@ class App:
         return s
 
     # ---------- live stream: one watcher thread shared by every open console ----------
-    def stream_open(self):
+    def stream_open(self) -> bool:
         with self.lock:
             if self._streams >= self.max_streams:
                 return False
@@ -424,11 +431,11 @@ class App:
                 self._watcher.start()
             return True
 
-    def stream_close(self):
+    def stream_close(self) -> None:
         with self.lock:
             self._streams -= 1
 
-    def _publish(self, evs):
+    def _publish(self, evs: Sequence[tuple[str, JSON]]) -> None:
         with self._cond:
             self._events.extend(evs)
             self._ev_total += len(evs)
@@ -436,7 +443,7 @@ class App:
                 del self._events[:len(self._events) - 2000]
             self._cond.notify_all()
 
-    def events_since(self, idx, timeout):
+    def events_since(self, idx: int, timeout: float) -> tuple[list[tuple[str, JSON]], int]:
         """Events after position idx; waits up to timeout for new ones. Returns (events, new idx)."""
         with self._cond:
             self._cond.wait_for(lambda: self._ev_total > idx, timeout)
@@ -445,13 +452,13 @@ class App:
             return self._events[max(0, idx - first):], have
 
     @staticmethod
-    def _heads(c):
+    def _heads(c: sqlite3.Connection) -> tuple[int, int, int, int]:
         return (c.execute("SELECT COALESCE(MAX(id),0) FROM frames").fetchone()[0],
                 c.execute("SELECT COALESCE(MAX(id),0) FROM fetches").fetchone()[0],
                 c.execute("SELECT COALESCE(MAX(seq),0) FROM log").fetchone()[0],
                 dbm.meta_get(c, "last_attempt_ms", 0))
 
-    def _watch(self, start):
+    def _watch(self, start: tuple[int, int, int, int]) -> None:
         """Every 2 s: anything new in the database? Turn it into events for the open consoles.
         The fetch job is a separate process, so the database is the only place to look."""
         heads = self._heads
@@ -499,10 +506,10 @@ class App:
             if evs:
                 self._publish(evs)
 
-    def fetch_now(self, sat=None):
+    def fetch_now(self, sat: JSON | None=None) -> tuple[bool, str]:
         with self.ro() as c:
             last = dbm.smeta_get(c, sat["norad"], "last_attempt_ms", 0) if sat else dbm.meta_get(c, "last_attempt_ms", 0)
-            never_ok = bool(sat) and dbm.smeta_get(c, sat["norad"], "last_ok_ms") is None
+            never_ok = bool(sat and dbm.smeta_get(c, sat["norad"], "last_ok_ms") is None)
         with self.lock:   # check and claim in one step, so two quick clicks can't both start one
             if self._fetching:
                 return False, "A fetch is already running."
@@ -512,7 +519,7 @@ class App:
                 return False, "Fetched less than two minutes ago. SatNOGS is volunteer-run, so give it a moment."
             self._fetching = True
 
-        def work():
+        def work() -> None:
             try:
                 from .fetch import run
                 run(self.cfg, force=True, log=lambda m: None, only=sat["norad"] if sat else None)
@@ -523,18 +530,18 @@ class App:
         return True, f"Fetching {sat['name'] if sat else 'all satellites'} from SatNOGS now."
 
 
-def make_handler(app):
+def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
     class H(BaseHTTPRequestHandler):
         server_version = "DownlinkDesk/" + __version__
         timeout = 60   # a client that stops sending mid-request is dropped, not kept on a thread forever
 
-        def log_message(self, fmt, *args):
+        def log_message(self, fmt: str, *args: Any) -> None:
             pass
 
-        def _gzip_ok(self):
+        def _gzip_ok(self) -> bool:
             return "gzip" in (self.headers.get("Accept-Encoding") or "")
 
-        def _json(self, obj, status=200):
+        def _json(self, obj: Any, status: int=200) -> None:
             try:
                 body = json.dumps(obj, separators=(",", ":"), allow_nan=False).encode()
             except ValueError:   # a NaN or infinity somewhere: browsers can't parse those, so send null
@@ -550,7 +557,7 @@ def make_handler(app):
             self.end_headers()
             self.wfile.write(body)
 
-        def _text(self, text, ctype, filename=None):
+        def _text(self, text: str, ctype: str, filename: str | None=None) -> None:
             body = text.encode()
             self.send_response(200)
             self.send_header("Content-Type", ctype)
@@ -561,7 +568,7 @@ def make_handler(app):
             self.end_headers()
             self.wfile.write(body)
 
-        def _same_origin(self):
+        def _same_origin(self) -> bool:
             """Block other websites from making changes through a visitor's browser (CSRF): the
             console always sends JSON, which a plain cross-site form can't, and a browser that
             sends an Origin must be on this console's own address."""
@@ -572,11 +579,11 @@ def make_handler(app):
                 return urlparse(origin).netloc == (self.headers.get("Host") or "")
             return True
 
-        def _authorised(self):
+        def _authorised(self) -> bool:
             code = app.cfg["server"]["write_passcode"]
             return not code or passcode_ok(self.headers.get("X-Passcode", ""), code)
 
-        def _host_refused(self):
+        def _host_refused(self) -> bool:
             if host_allowed(self.headers.get("Host"), allowed_hosts(app.cfg)):
                 return False
             name = re.sub(r"[^A-Za-z0-9.:\[\]-]", "", self.headers.get("Host") or "")[:80]
@@ -584,7 +591,7 @@ def make_handler(app):
                                  "add it to allowed_hosts under [server] in config.toml and restart the console."}, 403)
             return True
 
-        def _body(self):
+        def _body(self) -> JSON:
             n = int(self.headers.get("Content-Length") or 0)
             if n < 0 or n > 64_000:
                 raise ValueError("request too large")
@@ -593,7 +600,7 @@ def make_handler(app):
                 raise ValueError("expected a JSON object")
             return body
 
-        def do_GET(self):
+        def do_GET(self) -> None:
             if self._host_refused():
                 return
             u = urlparse(self.path)
@@ -677,7 +684,7 @@ def make_handler(app):
                 traceback.print_exc()
                 return self._json({"error": "internal error (details in the server's log)"}, 500)
 
-        def do_POST(self):
+        def do_POST(self) -> None:
             if self._host_refused():
                 return
             u = urlparse(self.path)
@@ -691,7 +698,7 @@ def make_handler(app):
                 body = self._body()
                 if p == "/api/log":
                     if body.get("kind") == "limits":
-                        d = body.get("data") if isinstance(body.get("data"), dict) else {}
+                        d = body["data"] if isinstance(body.get("data"), dict) else {}
                         if not isinstance(d.get("ch"), str) or not _good_limits(d.get("lim")):
                             raise ValueError("limits must be four numbers (or blanks) for a channel")
                     with app.lock:
@@ -725,10 +732,10 @@ def make_handler(app):
                 traceback.print_exc()
                 return self._json({"error": "internal error (details in the server's log)"}, 500)
 
-        def _event(self, name, data):
+        def _event(self, name: str, data: Any) -> None:
             self.wfile.write(f"event: {name}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n".encode())
 
-        def _stream(self):
+        def _stream(self) -> None:
             """Server-sent events: frames the moment the Pi stores them, fetch progress, new log
             entries. One shared watcher feeds every open console."""
             if not app.stream_open():
@@ -754,7 +761,7 @@ def make_handler(app):
             finally:
                 app.stream_close()
 
-        def _static(self, p):
+        def _static(self, p: str) -> None:
             if p == "/":
                 p = "/index.html"
             if p == "/training":
@@ -797,7 +804,7 @@ I64 = 2**62
 PRIVATE_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".localhost", ".ts.net")
 
 
-def host_allowed(host_header, extra=()):
+def host_allowed(host_header: str | None, extra: Iterable[object]=()) -> bool:
     """Whether a request's Host is a way people really reach this console: an IP address, a bare
     machine name, localhost or a private-network name, or one listed in allowed_hosts."""
     h = (host_header or "").strip().lower()
@@ -819,17 +826,21 @@ def host_allowed(host_header, extra=()):
     return "." not in name or name == "localhost" or name.endswith(PRIVATE_SUFFIXES)
 
 
-def allowed_hosts(cfg):
+def allowed_hosts(cfg: Config) -> list[str]:
     v = cfg["server"].get("allowed_hosts") or ""
     return [x for x in (v if isinstance(v, list) else str(v).split(",")) if str(x).strip()]
 
 
-def passcode_ok(given, code):
+def passcode_ok(given: str | None, code: object) -> bool:
     """Constant-time compare that can't crash on odd characters (compare_digest refuses non-ASCII str)."""
     return hmac.compare_digest((given or "").encode("utf-8", "replace"), str(code).encode("utf-8", "replace"))
 
 
-def _num(src, name, default, lo, hi, integer=True):
+@overload
+def _num(src: Mapping[str, Any], name: str, default: Any, lo: float, hi: float, integer: Literal[True] = True) -> int: ...
+@overload
+def _num(src: Mapping[str, Any], name: str, default: Any, lo: float, hi: float, integer: Literal[False]) -> float: ...
+def _num(src: Mapping[str, Any], name: str, default: Any, lo: float, hi: float, integer: bool=True) -> float:
     """A number from a request, clamped to [lo, hi]. Rejects NaN, infinity and absurd sizes
     (SQLite integers are 64-bit) with a clean 400 instead of a crash."""
     raw = src.get(name, default)
@@ -843,7 +854,7 @@ def _num(src, name, default, lo, hi, integer=True):
     return int(v) if integer else v
 
 
-def _finite(o):
+def _finite(o: Any) -> Any:
     if isinstance(o, float):
         return o if math.isfinite(o) else None
     if isinstance(o, dict):
@@ -853,14 +864,14 @@ def _finite(o):
     return o
 
 
-def _cell(v):
+def _cell(v: object) -> str:
     """Spreadsheet-safe text: a cell starting with = + - @ would run as a formula in Excel, and
     observer names come from volunteers."""
     v = "" if v is None else str(v)
     return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
 
 
-def export_csv_rows(app, sat):
+def export_csv_rows(app: App, sat: JSON) -> Iterator[str]:
     """Yields CSV text a few hundred rows at a time, so a year of data never sits in memory."""
     ids = [c["id"] for c in app.spec(sat)["channels"]]
     buf = io.StringIO()
@@ -887,13 +898,13 @@ def export_csv_rows(app, sat):
     yield buf.getvalue()
 
 
-def watch_for_restart(flag, check_s=2.0, exit=os._exit):
+def watch_for_restart(flag: Path, check_s: float=2.0, exit: Callable[[int], object]=os._exit) -> threading.Thread:
     """The updater runs without administrator rights, so it can't restart this service itself. It
     leaves a file instead; on seeing it the console exits with a failure code and systemd
     (Restart=on-failure) starts it again on the new code a few seconds later."""
     with contextlib.suppress(OSError):
         flag.unlink()                 # a leftover from before this start is already done
-    def loop():
+    def loop() -> None:
         while True:
             time.sleep(check_s)
             if flag.exists():
@@ -907,7 +918,7 @@ def watch_for_restart(flag, check_s=2.0, exit=os._exit):
     return t
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None=None) -> None:
     ap = argparse.ArgumentParser(description="Downlink Desk console server")
     ap.add_argument("--config")
     a = ap.parse_args(argv)

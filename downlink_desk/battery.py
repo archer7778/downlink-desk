@@ -15,9 +15,13 @@ may not publish, so every assumption lives in the channels file under "battery",
 """
 import math
 import random
+import sqlite3
 import statistics
+from collections.abc import Callable, Sequence
+from typing import Any, cast
 
 from . import db as dbm
+from ._types import JSON
 
 DAY = 86_400_000
 BIN = 5            # minutes of orbit phase per bin
@@ -40,7 +44,7 @@ OCV = [(0.00, 3.00), (0.05, 3.45), (0.10, 3.55), (0.20, 3.62), (0.30, 3.66), (0.
        (0.60, 3.82), (0.70, 3.90), (0.80, 3.98), (0.90, 4.07), (1.00, 4.18)]
 
 
-def ocv_cell(soc):
+def ocv_cell(soc: float) -> float:
     soc = min(1.0, max(0.0, soc))
     for (s0, v0), (s1, v1) in zip(OCV, OCV[1:]):
         if soc <= s1:
@@ -48,7 +52,7 @@ def ocv_cell(soc):
     return OCV[-1][1]
 
 
-def _soc(v_cell):
+def _soc(v_cell: float) -> float:
     if v_cell is None:
         return None
     if v_cell <= OCV[0][1]:
@@ -59,7 +63,7 @@ def _soc(v_cell):
     return 1.0
 
 
-def _rt(temp_c, ea=25_000.0):
+def _rt(temp_c: float | None, ea: float=25_000.0) -> float:
     """How much higher internal resistance is at this temperature than at 25 °C (Arrhenius)."""
     if temp_c is None:
         return 1.0
@@ -67,7 +71,7 @@ def _rt(temp_c, ea=25_000.0):
     return math.exp(ea / 8.314 * (1 / t - 1 / 298.15))
 
 
-def _slope(pts):
+def _slope(pts: Sequence[tuple[float, ...]]) -> tuple[float, float] | None:
     """Least-squares slope and correlation of y on x for points (t, x, y)."""
     if len(pts) < 3:
         return None
@@ -81,12 +85,12 @@ def _slope(pts):
     return sxy / sxx, sxy / math.sqrt(sxx * syy)
 
 
-def _mean2(a, b):
+def _mean2(a: float | None, b: float | None) -> float | None:
     v = [x for x in (a, b) if x is not None]
     return sum(v) / len(v) if v else None
 
 
-def _slope2(pts):
+def _slope2(pts: Sequence[tuple[float, ...]]) -> tuple[float, float] | None:
     """Fit y = R·x + β·dt for points (t, x, y, dt); returns (R, partial correlation of y with x)."""
     if len(pts) < 5:
         return None
@@ -109,7 +113,7 @@ def _slope2(pts):
     return r, (cxy / math.sqrt(cxx * cyy) if cxx > 0 and cyy > 0 else 0.0)
 
 
-def _passes(pts, gap_ms=15 * 60_000):
+def _passes(pts: Sequence[Any], gap_ms: int=15 * 60_000) -> list[list[Any]]:
     """Group time-sorted tuples (t, ...) into passes; frames within one pass aren't independent."""
     out, cur, last = [], [], None
     for p in sorted(pts, key=lambda p: p[0]):
@@ -123,7 +127,7 @@ def _passes(pts, gap_ms=15 * 60_000):
     return out
 
 
-def _boot(groups, stat, n=200):
+def _boot(groups: Sequence[Sequence[Any]], stat: Callable[[list[Any]], float | None], n: int=200) -> tuple[float, float] | None:
     """90% range of a statistic by resampling whole passes."""
     if len(groups) < 5:
         return None
@@ -139,15 +143,15 @@ def _boot(groups, stat, n=200):
     return vals[int(.05 * len(vals))], vals[int(.95 * len(vals)) - 1]
 
 
-def _med(v):
+def _med(v: Sequence[float]) -> float | None:
     return statistics.median(v) if v else None
 
 
-def _load(conn, norad, b, since, now):
+def _load(conn: sqlite3.Connection, norad: int, b: JSON, since: int, now: int) -> tuple[list[JSON], float | None]:
     vch, cch, dch, tch = b["voltage"]["channel"], b.get("charge"), b.get("discharge"), b.get("temperature")
     ids = [x for x in (vch, cch, dch, tch) if x]
     q = ",".join("?" * len(ids))
-    frames = {}
+    frames: dict[int, dict[Any, Any]] = {}
     for r in conn.execute(f"SELECT p.frame_id, p.channel, p.value, p.ts_ms, f.phase_min, f.shadow_min, f.sunlit "
                           f"FROM points p JOIN frames f ON f.id=p.frame_id WHERE p.norad=? AND p.ts_ms>? AND p.ts_ms<=? "
                           f"AND p.channel IN ({q}) ORDER BY p.ts_ms", (norad, since, now, *ids)):
@@ -166,7 +170,7 @@ def _load(conn, norad, b, since, now):
     return sorted(out, key=lambda x: x["t"]), scale
 
 
-def _volt_scale(b, raw):
+def _volt_scale(b: JSON, raw: Sequence[float]) -> float | None:
     """Volts per count. 'auto' picks the scale that puts the median inside the pack's range."""
     s = b["voltage"].get("scale", "auto")
     if s != "auto":
@@ -181,7 +185,7 @@ def _volt_scale(b, raw):
     return None
 
 
-def _clipped_mean(v):
+def _clipped_mean(v: Sequence[float]) -> float | None:
     """Mean, after dropping readings wildly out of line (decoding glitches). Currents are averaged
     rather than taking the median, because short bursts (the radio transmitting) really use charge."""
     if not v:
@@ -192,9 +196,9 @@ def _clipped_mean(v):
     return sum(keep) / len(keep)
 
 
-def _bins(rows, key, period, agg=None):
+def _bins(rows: Sequence[JSON], key: str, period: float, agg: Callable[[list[float]], float | None] | None=None) -> tuple[list[float | None], list[list[float]]]:
     nb = max(1, int(math.ceil(period / BIN)))
-    by = [[] for _ in range(nb)]
+    by: list[list[float]] = [[] for _ in range(nb)]
     for r in rows:
         if r["phase"] is not None and r.get(key) is not None:
             by[int(r["phase"] // BIN) % nb].append(r[key])
@@ -205,7 +209,7 @@ def _bins(rows, key, period, agg=None):
     return out, by
 
 
-def _fill(bins):
+def _fill(bins: Sequence[float | None]) -> list[float] | None:
     """Fill gaps by linear interpolation around the orbit (it's a cycle)."""
     n = len(bins)
     known = [i for i, v in enumerate(bins) if v is not None]
@@ -217,25 +221,27 @@ def _fill(bins):
             prev = max([k for k in known if k < i], default=known[-1] - n)
             nxt = min([k for k in known if k > i], default=known[0] + n)
             a, b = bins[prev % n], bins[nxt % n]
+            assert a is not None and b is not None   # prev and nxt are known bins
             out[i] = a + (b - a) * (i - prev) / (nxt - prev)
-    return out
+    return cast(list[float], out)   # every gap is filled now
 
 
-def _period(conn, norad):
+def _period(conn: sqlite3.Connection, norad: int) -> tuple[float, float | None]:
     tle = dbm.smeta_get(conn, norad, "tle")
     if tle:
         from sgp4.api import Satrec
+
         from .orbit import period_min, shadow_minutes
         return period_min(Satrec.twoline2rv(tle["tle1"], tle["tle2"])), shadow_minutes(tle["tle1"], tle["tle2"], dbm.now_ms())
     return 95.0, None
 
 
-def _round_sig(x, n=2):
+def _round_sig(x: float, n: int=2) -> int | float:
     """745,291 -> 750,000: a model's answer shouldn't look more precise than it is."""
     return int(float(f"{x:.{n}g}")) if x else x
 
 
-def _check(cid, title, status, value, detail):
+def _check(cid: str, title: str, status: str, value: str, detail: str) -> dict[str, str]:
     return {"id": cid, "title": title, "status": status, "value": value, "detail": detail}
 
 
@@ -243,7 +249,7 @@ SIDE_MIN_FRAMES = 30   # frames needed in each of sunlight and eclipse before th
 SIDE_MIN_PASSES = 8    # ...from at least this many separate passes (frames in one pass aren't independent)
 
 
-def _orbit_net(rows, period):
+def _orbit_net(rows: Sequence[JSON], period: float) -> tuple[list[float | None], list[list[float]], list[float] | None, float, float | None]:
     """Average net current at each point in the orbit, and its integral (mAh per orbit) if the
     frames cover at least half the orbit. Returns (bins, raw bins, filled bins, coverage, balance)."""
     nb = max(1, int(math.ceil(period / BIN)))
@@ -257,7 +263,7 @@ def _orbit_net(rows, period):
     return net_b, net_raw, netf, cover, balance
 
 
-def _judge_balance(res, phased, sunset, cap_mah, v_full):
+def _judge_balance(res: JSON, phased: Sequence[JSON], sunset: float | None, cap_mah: float, v_full: float) -> dict[str, str]:
     """Turn the integrated balance into a verdict, without crying wolf.
 
     Volunteer stations don't hear the satellite evenly around the orbit, so one side (often the
@@ -280,7 +286,7 @@ def _judge_balance(res, phased, sunset, cap_mah, v_full):
     side_txt = ", ".join(f"{n} frames from {p} passes in {k}" for k, (n, p) in sides.items())
     thin = [k for k, (n, p) in sides.items() if n < SIDE_MIN_FRAMES or p < SIDE_MIN_PASSES]
 
-    def out(status, detail):
+    def out(status: str, detail: str) -> dict[str, str]:
         res["balance_status"] = status
         return _check("balance", "Energy balance per orbit", status,
                       f"{bal:+.0f} mAh" + ("?" if status == "unclear" else ""), detail)
@@ -311,7 +317,7 @@ def _judge_balance(res, phased, sunset, cap_mah, v_full):
                f"covering {res['coverage']:.0%} of the orbit.")
 
 
-def analyse(conn, spec, norad, launched=None, now=None):
+def analyse(conn: sqlite3.Connection, spec: JSON, norad: int, launched: str | None=None, now: int | None=None) -> JSON:
     b = spec.get("battery")
     if not b:
         return {"available": False}
@@ -368,7 +374,9 @@ def analyse(conn, spec, norad, launched=None, now=None):
     if shadow and sunset is not None:
         shade_net = [r["net"] for r in phased if r["net"] is not None and r["phase"] >= sunset]
         if len(shade_net) >= 5:   # average drain in shadow (trimmed mean: energy needs a mean) × time in shadow
-            used = -_clipped_mean(shade_net) * shadow / 60
+            drain = _clipped_mean(shade_net)
+            assert drain is not None   # shade_net isn't empty
+            used = -drain * shadow / 60
         else:
             used = None
         if used is not None:
@@ -395,6 +403,7 @@ def analyse(conn, spec, norad, launched=None, now=None):
                             + ("It tops up each orbit." if full else "It isn't getting back to full: less solar input, more load, or an ageing pack.")))
         if len(eoe) >= 5:
             vmin = _med([r["v"] for r in eoe if r["t"] > now - WINDOW_DAYS * DAY] or [r["v"] for r in eoe])
+            assert vmin is not None
             margin = vmin - b["v_empty"]
             res["v_end_eclipse"] = round(vmin, 3)
             res["eoe_series"] = [[r["t"], round(r["v"], 4)] for r in eoe]
@@ -445,7 +454,7 @@ def analyse(conn, spec, norad, launched=None, now=None):
         # in that time, but the current does (the radio transmitting), so ΔV/ΔI is the resistance.
         # A small Δt term soaks up the slow drift in charge across the pair.
         seq = [r for r in recent if r["v"] is not None and r["net"] is not None]
-        pairs = []
+        pairs: list[tuple[float, ...]] = []
         for a, b_ in zip(seq, seq[1:]):
             dt = (b_["t"] - a["t"]) / 1000
             if 0 < dt <= 180 and abs(b_["net"] - a["net"]) >= 20:
@@ -483,9 +492,9 @@ def analyse(conn, spec, norad, launched=None, now=None):
                 if pairs[-1][0] - pairs[0][0] >= 10 * DAY:
                     mid = pairs[0][0] + (pairs[-1][0] - pairs[0][0]) / 2
                     sl = _slope2 if method == "within-pass" else _slope
-                    a, b2 = sl([p for p in pairs if p[0] < mid]), sl([p for p in pairs if p[0] >= mid])
-                    if a and b2 and a[0] > 0:
-                        res["resistance_change_pct"] = round((b2[0] / a[0] - 1) * 100, 1)
+                    early, late = sl([p for p in pairs if p[0] < mid]), sl([p for p in pairs if p[0] >= mid])
+                    if early and late and early[0] > 0:
+                        res["resistance_change_pct"] = round((late[0] / early[0] - 1) * 100, 1)
             ch = res.get("resistance_change_pct")
             rr = res.get("resistance_range_mohm")
             C.append(_check("res", "Internal resistance (at 25 °C)", "info" if ok else "unknown",
@@ -562,7 +571,7 @@ def analyse(conn, spec, norad, launched=None, now=None):
             tf_cal = max(0.5, arr)    # calendar ageing does slow down when cool
             fade_budget = 1 - life_p["eol_capacity"]
 
-            def life(n100, k):
+            def life(n100: float, k: float) -> tuple[float, float, float | None]:
                 n_eol = n100 * max(dod, 0.02) ** (-k) / tf             # cycles to end of life at this depth
                 cyc_rate = fade_budget / n_eol                           # capacity lost per cycle
                 cal_rate = life_p["calendar_fade_per_year"] * tf_cal     # per year
@@ -571,13 +580,13 @@ def analyse(conn, spec, norad, launched=None, now=None):
                 left = max(0.0, fade_budget - used)
                 return n_eol, 1 - used, left / per_year if per_year else None
 
-            mid = life(life_p["cycles_at_100_dod"], life_p["dod_exponent"])
+            central = life(life_p["cycles_at_100_dod"], life_p["dod_exponent"])
             pess = life(life_p["cycles_at_100_dod"] / 1.6, life_p["dod_exponent"] - 0.2)
             opt = life(life_p["cycles_at_100_dod"] * 1.6, life_p["dod_exponent"] + 0.2)
-            res["life"] = {"cycle_life": round(mid[0]), "capacity_now": round(mid[1], 3),
+            res["life"] = {"cycle_life": round(central[0]), "capacity_now": round(central[1], 3),
                            "capacity_range": [round(pess[1], 3), round(opt[1], 3)],
-                           "years_left": round(mid[2], 1) if mid[2] is not None else None,
-                           "years_left_range": [round(pess[2], 1), round(opt[2], 1)],
+                           "years_left": round(central[2], 1) if central[2] is not None else None,
+                           "years_left_range": [round(x, 1) if x is not None else None for x in (pess[2], opt[2])],
                            "temp_factor": round(tf, 2)}
             L = res["life"]
             st = "ok" if L["years_left"] and L["years_left"] > 2 else "warn" if L["years_left"] and L["years_left"] > 0.5 else "crit"
@@ -598,7 +607,7 @@ def analyse(conn, spec, norad, launched=None, now=None):
     return res
 
 
-def summary_line(r):
+def summary_line(r: JSON) -> str | None:
     if not r.get("available"):
         return None
     if r.get("grade") == "learning":

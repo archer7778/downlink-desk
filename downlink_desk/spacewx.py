@@ -10,10 +10,14 @@ Fetched every 3 hours, a few hundred kB at most, and stored in the same database
 import datetime as _dt
 import json
 import math
+import sqlite3
 import urllib.request
+from typing import Any
 
 from . import __version__
 from . import db as dbm
+from ._types import JSON, Log
+from .config import Config
 
 DAY = 86_400_000
 PATHS = {"kp": "/products/noaa-planetary-k-index.json",
@@ -21,21 +25,23 @@ PATHS = {"kp": "/products/noaa-planetary-k-index.json",
          "xray": "/json/goes/primary/xrays-6-hour.json"}
 
 
-def _t(s):
+def _t(s: str) -> int:
     s = str(s).strip().replace(" ", "T").rstrip("Z").split(".")[0]
     d = _dt.datetime.fromisoformat(s)
     return int(d.replace(tzinfo=_dt.timezone.utc).timestamp() * 1000)
 
 
-def _get(url):
+def _get(url: str) -> Any:
     req = urllib.request.Request(url, headers={"User-Agent": f"DownlinkDesk/{__version__} (+github.com/archer7778/downlink-desk)",
                                                "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.loads(r.read(4_000_000))
 
 
-def parse_kp(data):
+def parse_kp(data: Any) -> list[tuple[int, float]]:
     out = []
+    v: Any
+    t: Any
     for row in data or []:
         try:
             if isinstance(row, dict):
@@ -53,7 +59,7 @@ def parse_kp(data):
     return out
 
 
-def parse_f107(data):
+def parse_f107(data: Any) -> list[tuple[int, float]]:
     out = []
     for row in data or []:
         try:
@@ -65,9 +71,9 @@ def parse_f107(data):
     return out
 
 
-def parse_xray(data):
+def parse_xray(data: Any) -> list[tuple[int, float]]:
     """Long-wavelength channel (0.1-0.8 nm, the one flare classes use), as 30-minute peaks."""
-    peaks = {}
+    peaks: dict[int, float] = {}
     for row in data or []:
         try:
             if row.get("energy") != "0.1-0.8nm" or row.get("flux") is None:
@@ -84,7 +90,7 @@ def parse_xray(data):
 PARSE = {"kp": parse_kp, "f107": parse_f107, "xray": parse_xray}
 
 
-def refresh(conn, cfg, log=print, force=False):
+def refresh(conn: sqlite3.Connection, cfg: Config, log: Log=print, force: bool=False) -> None:
     sw = cfg["spaceweather"]
     if not sw.get("enabled", True):
         return
@@ -111,7 +117,7 @@ def refresh(conn, cfg, log=print, force=False):
         log("Space weather updated: " + ", ".join(got) + ".")
 
 
-def g_scale(kp):
+def g_scale(kp: float | None) -> str | None:
     """NOAA geomagnetic storm level: Kp 5 is G1 (minor) up to Kp 9 G5 (extreme)."""
     if kp is None:
         return None
@@ -122,7 +128,7 @@ def g_scale(kp):
 G_NAME = {"G1": "minor", "G2": "moderate", "G3": "strong", "G4": "severe", "G5": "extreme"}
 
 
-def flare_class(flux):
+def flare_class(flux: float | None) -> str | None:
     if not flux or flux <= 0:
         return None
     for letter, base in (("X", 1e-4), ("M", 1e-5), ("C", 1e-6), ("B", 1e-7), ("A", 1e-8)):
@@ -131,17 +137,17 @@ def flare_class(flux):
     return "A0.0"
 
 
-def view(conn, since_ms, now=None):
+def view(conn: sqlite3.Connection, since_ms: float, now: int | None=None) -> JSON:
     now = now or dbm.now_ms()
     series = {k: [[r[0], r[1]] for r in conn.execute("SELECT t_ms, value FROM spacewx WHERE kind=? AND t_ms>? ORDER BY t_ms",
                                                       (k, since_ms))] for k in PATHS}
 
-    def last(kind):
+    def last(kind: str) -> tuple[int | None, float | None]:
         r = conn.execute("SELECT t_ms, value FROM spacewx WHERE kind=? AND t_ms<=? ORDER BY t_ms DESC LIMIT 1",
                          (kind, now)).fetchone()
         return (r[0], r[1]) if r else (None, None)
 
-    def peak(kind, hours):
+    def peak(kind: str, hours: float) -> tuple[int | None, float | None]:
         r = conn.execute("SELECT t_ms, value FROM spacewx WHERE kind=? AND t_ms>? AND t_ms<=? ORDER BY value DESC LIMIT 1",
                          (kind, now - hours * 3600_000, now)).fetchone()
         return (r[0], r[1]) if r else (None, None)

@@ -15,8 +15,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from typing import Any
 
 from . import __version__
+from ._types import JSON
 
 USER_AGENT = f"DownlinkDesk/{__version__} (+https://github.com/archer7778/downlink-desk)"
 MIN_GAP_S = 11.0
@@ -27,12 +29,12 @@ class AuthError(Exception):
 
 
 class Refused(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status: int | None, message: str) -> None:
         super().__init__(message)
         self.status = status
 
 
-_LAST = {}                  # host -> monotonic time of the last request
+_LAST: dict[str, float] = {}                  # host -> monotonic time of the last request
 _PACE_LOCK = threading.Lock()
 
 
@@ -40,7 +42,7 @@ class _StayOnHost(urllib.request.HTTPRedirectHandler):
     """urllib follows redirects by itself and copies every header, the API key included, to
     wherever they point. Follow one only within the same host and scheme; refuse anything else."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: http.client.HTTPMessage, newurl: str) -> urllib.request.Request | None:
         old, new = urllib.parse.urlparse(req.full_url), urllib.parse.urlparse(newurl)
         if (new.scheme, new.netloc) != (old.scheme, old.netloc):
             raise Refused(code, "SatNOGS redirected off its own address; not following it")
@@ -50,7 +52,7 @@ class _StayOnHost(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_StayOnHost)
 
 
-def _first(data):
+def _first(data: Any) -> JSON | None:
     """The first record of a list answer (bare or paged), or None."""
     items = data.get("results", [data]) if isinstance(data, dict) else data
     if isinstance(items, list):
@@ -59,7 +61,7 @@ def _first(data):
 
 
 class Client:
-    def __init__(self, api, token=""):
+    def __init__(self, api: str, token: str="") -> None:
         self.api = api.rstrip("/")
         self.host = urllib.parse.urlparse(self.api).netloc
         self.scheme = urllib.parse.urlparse(self.api).scheme
@@ -67,9 +69,9 @@ class Client:
         # Tests can speed up pacing, but only against a local mock server.
         local = self.host.split(":")[0] in ("127.0.0.1", "localhost")
         self.gap = float(os.environ.get("DOWNLINK_DESK_MIN_GAP", MIN_GAP_S)) if local else MIN_GAP_S
-        self.last_status = None
+        self.last_status: int | None = None
 
-    def _get(self, url, params=None, auth=False, timeout=30, with_link=False):
+    def _get(self, url: str, params: dict[str, Any] | None=None, auth: bool=False, timeout: int=30, with_link: bool=False) -> Any:
         if params:
             url = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
         u = urllib.parse.urlparse(url)
@@ -116,21 +118,24 @@ class Client:
                 raise Refused(self.last_status, "SatNOGS sent an answer that wasn't valid JSON; trying next cycle")
         raise Refused(self.last_status, "SatNOGS kept refusing")
 
-    def satellite(self, norad):
+    def satellite(self, norad: int) -> JSON | None:
         return _first(self._get(f"{self.api}/satellites/", {"norad_cat_id": norad, "format": "json"}))
 
-    def tle(self, norad):
+    def tle(self, norad: int) -> JSON | None:
         return _first(self._get(f"{self.api}/tle/", {"norad_cat_id": norad, "format": "json"}))
 
-    def telemetry(self, norad, newer_than_ms=None, max_pages=3, start_ms=None, end_ms=None):
+    def telemetry(self, norad: int, newer_than_ms: int | None=None, max_pages: int=3, start_ms: int | None=None, end_ms: int | None=None) -> list[JSON]:
         """Newest-first frames. Stops paging once it reaches frames we already have.
         start_ms/end_ms limit the time window (used to fill in history, oldest end first).
         Handles both the cursor shape ({next, results}) and a bare list."""
-        frames, url, params = [], f"{self.api}/telemetry/", {"satellite": norad, "format": "json"}
+        frames: list[JSON] = []
+        url = f"{self.api}/telemetry/"
+        query: dict[str, Any] = {"satellite": norad, "format": "json"}
         if start_ms is not None:
-            params["start"] = _iso(start_ms)
+            query["start"] = _iso(start_ms)
         if end_ms is not None:
-            params["end"] = _iso(end_ms)
+            query["end"] = _iso(end_ms)
+        params: dict[str, Any] | None = query
         self.exhausted = False   # True when SatNOGS had no further page (not just our page limit)
         self.pages_used = 0
         for _ in range(max_pages):
@@ -143,20 +148,22 @@ class Client:
                 oldest = parse_ts(page[-1].get("timestamp"))
                 if oldest is not None and oldest <= newer_than_ms:
                     break
-            url = data.get("next") if isinstance(data, dict) else None
+            nxt = data.get("next") if isinstance(data, dict) else None
             params = None
-            if not url or not page:
+            if not nxt or not page:
                 self.exhausted = True
                 break
+            url = nxt
         return frames
 
 
-def scheduled_observations(network_api, norad):
+def scheduled_observations(network_api: str, norad: int) -> tuple[list[JSON], bool]:
     """Upcoming observations of the satellite scheduled on SatNOGS Network (public, no key).
     One request; the API returns the soonest-ending ~25 future observations."""
     c = Client(network_api)
-    items = []
-    url, params = f"{c.api}/observations/", {"norad_cat_id": norad, "status": "future", "format": "json"}
+    items: list[JSON] = []
+    url: str = f"{c.api}/observations/"
+    params: dict[str, Any] | None = {"norad_cat_id": norad, "status": "future", "format": "json"}
     complete = False
     # The list comes latest-first, 25 at a time, with the next page in a Link header
     # (the API rejects a page= parameter). Up to 4 pages reaches the soonest ones.
@@ -192,7 +199,7 @@ def scheduled_observations(network_api, norad):
     return out, complete
 
 
-def _f(v, lim):
+def _f(v: Any, lim: float) -> float | None:
     """A coordinate or angle from outside data: a finite number within ±lim, else None."""
     try:
         v = float(v)
@@ -201,7 +208,7 @@ def _f(v, lim):
     return v if math.isfinite(v) and -lim <= v <= lim else None
 
 
-def _next_link(header):
+def _next_link(header: str | None) -> str | None:
     """The rel="next" URL from an HTTP Link header, if any."""
     for part in (header or "").split(","):
         bits = part.split(";")
@@ -210,11 +217,11 @@ def _next_link(header):
     return None
 
 
-def _iso(ms):
+def _iso(ms: int) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ms / 1000))
 
 
-def parse_ts(s):
+def parse_ts(s: str | int | None) -> int | None:
     if not s or not isinstance(s, str):
         return None
     from datetime import datetime, timezone

@@ -3,6 +3,11 @@ the web server read while the fetch job writes."""
 import json
 import sqlite3
 import time
+from pathlib import Path
+from typing import Any
+
+from ._types import JSON
+from .config import Config
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS frames (
@@ -80,11 +85,11 @@ CREATE TABLE IF NOT EXISTS meta (
 """
 
 
-def now_ms():
+def now_ms() -> int:
     return int(time.time() * 1000)
 
 
-def connect(path):
+def connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
@@ -109,13 +114,13 @@ PER_SAT_META = ("tle", "satellite", "last_attempt_ms", "last_ok_ms", "auth_error
 SAME_PACKET_MS = 20_000
 
 
-def same_packet(conn, norad, frame_hex, ts):
+def same_packet(conn: sqlite3.Connection, norad: int, frame_hex: str, ts: int) -> bool:
     """True if this exact packet is already stored, heard by another station (or the same one twice)."""
     return conn.execute("SELECT 1 FROM frames WHERE norad=? AND ts_ms BETWEEN ? AND ? AND frame_hex=? LIMIT 1",
                         (norad, ts - SAME_PACKET_MS, ts + SAME_PACKET_MS, frame_hex)).fetchone() is not None
 
 
-def dedupe_frames(conn):
+def dedupe_frames(conn: sqlite3.Connection) -> int:
     """One-off clean-up for databases filled before packets were matched across stations: upper-case
     the hex, then keep the first copy of each packet and drop the rest with their channel values.
     Returns how many copies were removed."""
@@ -134,7 +139,7 @@ def dedupe_frames(conn):
     return len(ids)
 
 
-def migrate(conn, cfg):
+def migrate(conn: sqlite3.Connection, cfg: Config) -> None:
     """Bring a single-satellite (v0.1/v0.2) database up to multi-satellite form, once.
     Existing rows belong to the satellite in config.toml."""
     s = cfg["satellite"]
@@ -162,20 +167,20 @@ def migrate(conn, cfg):
         meta_set(conn, "deduped_v1", {"t": now_ms(), "removed": n})
 
 
-def satellites(conn, enabled_only=True):
+def satellites(conn: sqlite3.Connection, enabled_only: bool=True) -> list[JSON]:
     q = "SELECT * FROM satellites" + (" WHERE enabled=1" if enabled_only else "") + " ORDER BY added_ms"
     return [dict(r) for r in conn.execute(q)]
 
 
-def smeta_get(conn, norad, key, default=None):
+def smeta_get(conn: sqlite3.Connection, norad: int, key: str, default: Any=None) -> Any:
     return meta_get(conn, f"{key}:{norad}", default)
 
 
-def smeta_set(conn, norad, key, value):
+def smeta_set(conn: sqlite3.Connection, norad: int, key: str, value: Any) -> None:
     meta_set(conn, f"{key}:{norad}", value)
 
 
-def meta_get(conn, key, default=None):
+def meta_get(conn: sqlite3.Connection, key: str, default: Any=None) -> Any:
     row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
     if row is None:
         return default
@@ -185,20 +190,20 @@ def meta_get(conn, key, default=None):
         return default
 
 
-def meta_set(conn, key, value):
+def meta_set(conn: sqlite3.Connection, key: str, value: Any) -> None:
     conn.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                  (key, json.dumps(value)))
     conn.commit()
 
 
-def record_fetch(conn, ok, status, seen, new, message, norad=None):
+def record_fetch(conn: sqlite3.Connection, ok: bool, status: int | None, seen: int, new: int, message: str, norad: int | None=None) -> None:
     conn.execute("INSERT INTO fetches(t_ms,ok,http_status,frames_seen,frames_new,message,norad) VALUES(?,?,?,?,?,?,?)",
                  (now_ms(), 1 if ok else 0, status, seen, new, message[:500], norad))
     conn.execute("DELETE FROM fetches WHERE id NOT IN (SELECT id FROM fetches ORDER BY id DESC LIMIT 500)")
     conn.commit()
 
 
-def connect_ro(path):
+def connect_ro(path: Path) -> sqlite3.Connection:
     """A light read-only connection for the web server (no schema work, no writes)."""
     conn = sqlite3.connect(str(path), timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
@@ -206,16 +211,16 @@ def connect_ro(path):
     return conn
 
 
-def open_db(cfg):
+def open_db(cfg: Config) -> sqlite3.Connection:
     conn = connect(cfg.db_path)
     migrate(conn, cfg)
     return conn
 
 
-def storage(conn, db_path):
+def storage(conn: sqlite3.Connection, db_path: Path) -> JSON:
     """SD card size and use, the database's size, and how fast it's growing."""
     import shutil
-    out = {}
+    out: JSON = {}
     try:
         du = shutil.disk_usage(db_path.parent)
         out.update(disk_total=du.total, disk_used=du.used, disk_free=du.free)

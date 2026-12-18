@@ -8,15 +8,19 @@ activity at the time. Compared with how much of its time the satellite spends in
 that shows whether restarts cluster where radiation is highest: a classic single-event-upset sign.
 """
 import math
+import sqlite3
+from collections.abc import Sequence
+from typing import Any
 
 from . import db as dbm
+from ._types import JSON
 from .orbit import in_saa
 
 DAY = 86_400_000
 UNIT_S = {"h": 3600, "min": 60, "s": 1, "": 1}
 
 
-def _uptime_channels(conn, spec, norad):
+def _uptime_channels(conn: sqlite3.Connection, spec: JSON, norad: int) -> list[JSON]:
     chans = spec.get("channels") or []
     if chans and not spec.get("auto"):
         return [c for c in chans if c.get("counter") == "uptime"]
@@ -24,7 +28,7 @@ def _uptime_channels(conn, spec, norad):
     return [{"id": i, "name": i.replace("_", " ").capitalize(), "unit": "s"} for i in ids if "uptime" in i]
 
 
-def _boot_channels(conn, spec, norad):
+def _boot_channels(conn: sqlite3.Connection, spec: JSON, norad: int) -> list[JSON]:
     chans = spec.get("channels") or []
     if chans and not spec.get("auto"):
         return [c for c in chans if c.get("counter") == "reboot"]
@@ -33,14 +37,14 @@ def _boot_channels(conn, spec, norad):
             if ("boot" in i or "reset_c" in i) and "since" not in i]
 
 
-def _subsystem(name):
+def _subsystem(name: str) -> str:
     for word in ("UHF", "VHF", "S-band", "Power", "OBC", "ADCS", "EPS", "PSU"):
         if word.lower() in name.lower():
             return {"PSU": "Power unit", "EPS": "Power unit"}.get(word, word if word != "Power" else "Power unit")
     return name
 
 
-def _deglitch(rows):
+def _deglitch(rows: Sequence[Any]) -> list[Any]:
     """Drop single readings that disagree with both neighbours while the neighbours agree with each
     other: a corrupted frame (68, 19, 68), not a restart. A counter that really steps up stays up."""
     keep = [r for i, r in enumerate(rows)
@@ -48,10 +52,10 @@ def _deglitch(rows):
     return keep
 
 
-def restarts(conn, spec, norad, days=30, now=None):
+def restarts(conn: sqlite3.Connection, spec: JSON, norad: int, days: int=30, now: int | None=None) -> JSON:
     now = now or dbm.now_ms()
     since = now - days * DAY
-    found = []
+    found: list[JSON] = []
     # exact restart times from uptime counters
     for c in _uptime_channels(conn, spec, norad):
         k = UNIT_S.get(c.get("unit", ""), 1)
@@ -67,21 +71,21 @@ def restarts(conn, spec, norad, days=30, now=None):
                 # boot time; tolerance covers counters kept in whole hours
                 if i + 2 < len(rows) and abs(boot[i + 2] - boot[i]) <= max(120, k) * 1000 + 60_000:
                     continue
-                sub = _subsystem(c.get("name", c["id"]))
+                sub = _subsystem(c["name"] if "name" in c else c["id"])
                 if t0 - 60_000 <= at <= t1 and at >= since and not any(
                         f["subsystem"] == sub and abs(f["t"] - at) <= max(600, k) * 1000 for f in found):
                     found.append({"t": at, "exact": True, "subsystem": sub, "channel": c["id"], "seen": t1, "after": t0})
     # boot counters: catch restarts the uptime counters missed (time known only to a window), and
     # overrule an uptime "restart" the subsystem's own boot counter says never happened (a counter
     # that wrapped round, say)
-    boots = {}
+    boots: dict[str, list[list[Any]]] = {}
     for c in _boot_channels(conn, spec, norad):
         rows = conn.execute("SELECT ts_ms, value FROM points WHERE norad=? AND channel=? AND ts_ms>? ORDER BY ts_ms",
                             (norad, c["id"], since - 7 * DAY)).fetchall()
         rows = _deglitch(rows)
-        boots.setdefault(_subsystem(c.get("name", c["id"])), []).append(rows)
+        boots.setdefault(_subsystem(c["name"] if "name" in c else c["id"]), []).append(rows)
 
-    def denied(f):
+    def denied(f: JSON) -> bool:
         for rows in boots.get(f["subsystem"], []):
             before = [v for t, v in rows if t <= f["after"]]
             after = [v for t, v in rows if t >= f["seen"]]
@@ -95,7 +99,7 @@ def restarts(conn, spec, norad, days=30, now=None):
         rows = _deglitch(rows)
         for (t0, v0), (t1, v1) in zip(rows, rows[1:]):
             if v1 > v0:
-                sub = _subsystem(c.get("name", c["id"]))
+                sub = _subsystem(c["name"] if "name" in c else c["id"])
                 if not any(f["subsystem"] == sub and t0 - 600_000 <= f["t"] <= t1 + 600_000 for f in found):
                     found.append({"t": t1, "exact": False, "window": [t0, t1], "subsystem": sub,
                                   "channel": c["id"], "seen": t1, "count": int(v1 - v0)})
@@ -111,8 +115,8 @@ def restarts(conn, spec, norad, days=30, now=None):
     from .orbit import state
     kp = conn.execute("SELECT t_ms, value FROM spacewx WHERE kind='kp' AND t_ms>? ORDER BY t_ms", (since - DAY,)).fetchall()
 
-    def kp_at(t):
-        best = None
+    def kp_at(t: int) -> float | None:
+        best: float | None = None
         for tk, v in kp:
             if tk <= t:
                 best = v
@@ -127,7 +131,7 @@ def restarts(conn, spec, norad, days=30, now=None):
                 f.update(lat=st["lat"], lon=st["lon"], sunlit=st["sunlit"], saa=in_saa(st["lat"], st["lon"]))
         f["kp"] = kp_at(f["t"])
     # how often would we expect those conditions by chance?
-    stats = {"days": days, "total": len(found), "exact": sum(1 for f in found if f["exact"])}
+    stats: JSON = {"days": days, "total": len(found), "exact": sum(1 for f in found if f["exact"])}
     located = [f for f in found if "saa" in f]
     if sat is not None and located:
         n_s = n_saa = 0
@@ -148,12 +152,12 @@ def restarts(conn, spec, norad, days=30, now=None):
     return {"restarts": found[-50:], "stats": stats}
 
 
-def _binom_tail(n, k, p):
+def _binom_tail(n: int, k: int, p: float) -> float:
     """Chance of at least k of n restarts landing in the SAA if restarts happened anywhere at random."""
     return round(sum(math.comb(n, i) * p ** i * (1 - p) ** (n - i) for i in range(k, n + 1)), 4)
 
 
-def summary(r):
+def summary(r: JSON) -> str:
     s = r["stats"]
     if not s["total"]:
         return f"No restarts in the last {s['days']} days."

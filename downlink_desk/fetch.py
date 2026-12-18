@@ -11,22 +11,25 @@ Run by a systemd timer (every `poll_minutes`). Safe to run by hand:
 """
 import argparse
 import fcntl
-import sqlite3
 import json
+import sqlite3
 import sys
 import time
+from collections.abc import Sequence
 
-from . import baseline, catalog, spacewx, summary
+from sgp4.api import Satrec
+
+from . import baseline, catalog, decode, notify, satnogs, spacewx, summary
 from . import db as dbm
-from . import decode, notify, satnogs
-from .config import find_config
+from ._types import JSON, Log
+from .config import Config, find_config
 from .orbit import tle_epoch_ms, valid_tle
 
 DAY_MS = 86_400_000
-AUTO_SPEC = {"channels": [], "frame_types": []}
+AUTO_SPEC: JSON = {"channels": [], "frame_types": []}
 
 
-def spec_for(cfg, sat):
+def spec_for(cfg: Config, sat: JSON) -> JSON:
     """The channels file for a satellite, or automatic channels when it has none."""
     if sat.get("channels"):
         try:
@@ -37,7 +40,7 @@ def spec_for(cfg, sat):
     return AUTO_SPEC
 
 
-def refresh_meta(conn, client, norad, log):
+def refresh_meta(conn: sqlite3.Connection, client: satnogs.Client, norad: int, log: Log) -> None:
     """Once every 12 h: latest TLE and the satellite's SatNOGS record."""
     if dbm.now_ms() - (dbm.smeta_get(conn, norad, "meta_refreshed_ms", 0) or 0) < 12 * 3600_000:
         return
@@ -56,7 +59,7 @@ def refresh_meta(conn, client, norad, log):
         log(f"[{norad}] Could not refresh TLE/satellite record: {e}")
 
 
-def refresh_observations(conn, cfg, norad, log):
+def refresh_observations(conn: sqlite3.Connection, cfg: Config, norad: int, log: Log) -> None:
     """Every 3 h: which SatNOGS stations are scheduled to listen, and when. Public, one request."""
     if dbm.now_ms() - (dbm.smeta_get(conn, norad, "obs_refreshed_ms", 0) or 0) < 3 * 3600_000:
         return
@@ -82,7 +85,7 @@ def refresh_observations(conn, cfg, norad, log):
     log(f"[{norad}] Loaded {len(obs)} scheduled observations.")
 
 
-def _satrec(conn, norad):
+def _satrec(conn: sqlite3.Connection, norad: int) -> Satrec | None:
     tle = dbm.smeta_get(conn, norad, "tle")
     if not tle:
         return None
@@ -90,7 +93,7 @@ def _satrec(conn, norad):
     return Satrec.twoline2rv(tle["tle1"], tle["tle2"])
 
 
-def _context(sat, ts):
+def _context(sat: Satrec | None, ts: int) -> tuple[int | None, float | None, float | None]:
     if sat is None:
         return (None, None, None)
     from .orbit import state
@@ -98,7 +101,7 @@ def _context(sat, ts):
     return (1 if st["sunlit"] else 0, st["lat"], st["lon"]) if st else (None, None, None)
 
 
-def store(conn, sat_row, spec, frames):
+def store(conn: sqlite3.Connection, sat_row: JSON, spec: JSON, frames: list[JSON]) -> tuple[int, list[int | None]]:
     norad, decoder = sat_row["norad"], sat_row["decoder"]
     horizon = dbm.now_ms() + 3600_000
     orbit = _satrec(conn, norad)
@@ -140,7 +143,7 @@ HISTORY_WINDOW_MS = 6 * 3600_000
 HISTORY_MIN_WINDOW_MS = 3600_000
 
 
-def fill_history(conn, cfg, client, sat_row, spec, log, pages=None, days=None):
+def fill_history(conn: sqlite3.Connection, cfg: Config, client: satnogs.Client, sat_row: JSON, spec: JSON, log: Log, pages: int | None=None, days: int | None=None) -> bool:
     """Walk back through older frames on SatNOGS, a few pages at a time, until `history_days`
     are stored (or SatNOGS has nothing older). Old frames feed the health model and the
     battery check; they never trigger phone alerts. Returns True when history is complete.
@@ -197,7 +200,7 @@ def fill_history(conn, cfg, client, sat_row, spec, log, pages=None, days=None):
     return False
 
 
-def fetch_one(conn, cfg, client, sat_row, force, log):
+def fetch_one(conn: sqlite3.Connection, cfg: Config, client: satnogs.Client, sat_row: JSON, force: bool, log: Log) -> int:
     sc = cfg["satnogs"]
     norad = sat_row["norad"]
     now = dbm.now_ms()
@@ -261,7 +264,7 @@ def fetch_one(conn, cfg, client, sat_row, force, log):
     return 0
 
 
-def optimize(conn):
+def optimize(conn: sqlite3.Connection) -> None:
     """Keep query plans good as the tables grow; near-free. It reads statistics and then may write
     them, and in WAL mode a reader can't wait its way into being a writer if the web server wrote in
     between, so take the write lock first. Skipped if the database is busy; it's only housekeeping."""
@@ -274,7 +277,7 @@ def optimize(conn):
         conn.rollback()
 
 
-def run(cfg, force=False, log=print, only=None):
+def run(cfg: Config, force: bool=False, log: Log=print, only: int | None=None) -> int:
     conn = dbm.open_db(cfg)
     lock = open(cfg.db_path.parent / "fetch.lock", "w")
     try:
@@ -335,7 +338,7 @@ def run(cfg, force=False, log=print, only=None):
         lock.close()
 
 
-def history(cfg, days, only=None, log=print):
+def history(cfg: Config, days: int, only: int | None=None, log: Log=print) -> int:
     """One-off: fill in history now instead of a few pages per fetch."""
     conn = dbm.open_db(cfg)
     lock = open(cfg.db_path.parent / "fetch.lock", "w")
@@ -366,7 +369,7 @@ def history(cfg, days, only=None, log=print):
         lock.close()
 
 
-def rebuild(cfg, log=print):
+def rebuild(cfg: Config, log: Log=print) -> int:
     """Recompute every channel value and the orbit context from the stored frames,
     using the current channels files. Run after changing units or conversions."""
     conn = dbm.open_db(cfg)
@@ -394,7 +397,7 @@ def rebuild(cfg, log=print):
     return 0
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None=None) -> None:
     ap = argparse.ArgumentParser(description="Fetch telemetry from SatNOGS DB")
     ap.add_argument("--config")
     ap.add_argument("--force", action="store_true", help="fetch now instead of waiting for the interval")
