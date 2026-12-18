@@ -45,7 +45,7 @@ Demo = "https://archer7778.github.io/downlink-desk/"
 Manual = "https://archer7778.github.io/downlink-desk-manual/"
 
 [tool.setuptools]
-packages = ["downlink_desk"]
+packages = ["downlink_desk", "analysis"]
 
 [tool.setuptools.dynamic]
 version = { attr = "downlink_desk.__version__" }
@@ -59,7 +59,7 @@ addopts = "-q"
 
 [tool.mypy]
 python_version = "3.11"
-packages = ["downlink_desk"]
+packages = ["downlink_desk", "analysis"]
 disallow_untyped_defs = true
 disallow_incomplete_defs = true
 check_untyped_defs = true

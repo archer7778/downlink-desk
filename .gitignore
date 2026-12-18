@@ -11,3 +11,5 @@ data/
 demo/
 site/
 .env
+analysis/cache/
+*.egg-info/
